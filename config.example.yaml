@@ -1,5 +1,5 @@
-# Heimdall Configuration
-# Copy to ~/.config/heimdall/config.yaml
+# Beorn Configuration
+# Copy to ~/.config/beorn/config.yaml
 
 # This machine's identity
 hostname: "laptop"          # Friendly name for this machine

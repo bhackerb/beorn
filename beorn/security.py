@@ -11,7 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
-from heimdall.config import HeimdallConfig, SecurityConfig, STATE_DIR
+from beorn.config import BeornConfig, SecurityConfig, STATE_DIR
 
 
 class Severity(str, Enum):
@@ -344,7 +344,7 @@ def check_unattended_upgrades() -> list[Finding]:
     return findings
 
 
-def full_security_scan(config: HeimdallConfig) -> SecurityReport:
+def full_security_scan(config: BeornConfig) -> SecurityReport:
     """Run all configured security checks."""
     report = SecurityReport()
     sec = config.security

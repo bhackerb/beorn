@@ -9,21 +9,21 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from heimdall import __version__
-from heimdall.config import (
+from beorn import __version__
+from beorn.config import (
     CONFIG_PATH,
-    HeimdallConfig,
+    BeornConfig,
     ensure_dirs,
     load_config,
 )
 
 
-def cmd_scan(args: argparse.Namespace, config: HeimdallConfig) -> int:
+def cmd_scan(args: argparse.Namespace, config: BeornConfig) -> int:
     """One-shot update + security scan, print results."""
-    from heimdall.scanner import full_scan
-    from heimdall.security import full_security_scan
+    from beorn.scanner import full_scan
+    from beorn.security import full_security_scan
 
-    print(f"Heimdall scanning {config.hostname} ({config.role})...\n")
+    print(f"Beorn scanning {config.hostname} ({config.role})...\n")
 
     # Update scan
     print("=== Updates ===")
@@ -51,12 +51,12 @@ def cmd_scan(args: argparse.Namespace, config: HeimdallConfig) -> int:
     return 0
 
 
-def cmd_status(args: argparse.Namespace, config: HeimdallConfig) -> int:
+def cmd_status(args: argparse.Namespace, config: BeornConfig) -> int:
     """Show current state — pending updates, security posture."""
-    from heimdall.scanner import full_scan, check_reboot_required
-    from heimdall.security import full_security_scan
+    from beorn.scanner import full_scan, check_reboot_required
+    from beorn.security import full_security_scan
 
-    print(f"Heimdall v{__version__} — {config.hostname} ({config.role})")
+    print(f"Beorn v{__version__} — {config.hostname} ({config.role})")
     print(f"Config: {CONFIG_PATH}")
     print()
 
@@ -72,11 +72,11 @@ def cmd_status(args: argparse.Namespace, config: HeimdallConfig) -> int:
     return 0
 
 
-def cmd_apply(args: argparse.Namespace, config: HeimdallConfig) -> int:
+def cmd_apply(args: argparse.Namespace, config: BeornConfig) -> int:
     """Apply security updates."""
-    from heimdall.scanner import full_scan
-    from heimdall.policy import get_auto_applicable, classify_scan
-    from heimdall.updater import apply_updates
+    from beorn.scanner import full_scan
+    from beorn.policy import get_auto_applicable, classify_scan
+    from beorn.updater import apply_updates
 
     scan = full_scan()
     classified = classify_scan(scan, config)
@@ -113,11 +113,59 @@ def cmd_apply(args: argparse.Namespace, config: HeimdallConfig) -> int:
     return 0 if result.success else 1
 
 
-def cmd_report(args: argparse.Namespace, config: HeimdallConfig) -> int:
+def _execute_command(cmd: dict, config: BeornConfig) -> None:
+    """Execute a command received from Mithrandir."""
+    from beorn.scanner import full_scan
+    from beorn.security import full_security_scan
+    from beorn.policy import classify_scan
+    from beorn.updater import apply_updates
+    from beorn.reporter import send_report
+
+    command = cmd.get("command", "")
+    print(f"[{_ts()}] Command received: {command}")
+
+    if command == "scan":
+        scan_result = full_scan()
+        sec_result = full_security_scan(config)
+        print(f"[{_ts()}] Scan complete — {scan_result.summary()}, {sec_result.summary()}")
+        messages = send_report(config, scan_result, sec_result)
+        for msg in messages:
+            print(f"[{_ts()}]   {msg}")
+
+    elif command == "apply-security":
+        scan_result = full_scan()
+        classified = classify_scan(scan_result, config)
+        applicable = classified["auto_apply"]
+        if applicable:
+            print(f"[{_ts()}] Applying {len(applicable)} security updates...")
+            result = apply_updates(applicable, config)
+            print(f"[{_ts()}] Apply result: {result.summary()}")
+            sec_result = full_security_scan(config)
+            send_report(config, full_scan(), sec_result)
+        else:
+            print(f"[{_ts()}] No applicable security updates.")
+
+    elif command == "enable-auto-security":
+        from beorn.config import update_config_policy
+        update_config_policy(auto_security=True)
+        config.policy.auto_security = True
+        print(f"[{_ts()}] Auto-security enabled")
+
+    elif command == "disable-auto-security":
+        from beorn.config import update_config_policy
+        update_config_policy(auto_security=False)
+        config.policy.auto_security = False
+        print(f"[{_ts()}] Auto-security disabled")
+
+    else:
+        print(f"[{_ts()}] Unknown command: {command}")
+
+
+def cmd_report(args: argparse.Namespace, config: BeornConfig) -> int:
     """Send full report to Mithrandir."""
-    from heimdall.scanner import full_scan
-    from heimdall.security import full_security_scan
-    from heimdall.reporter import send_report
+    from beorn.scanner import full_scan
+    from beorn.security import full_security_scan
+    from beorn.reporter import send_report
 
     print(f"Scanning {config.hostname}...")
     scan = full_scan()
@@ -131,18 +179,19 @@ def cmd_report(args: argparse.Namespace, config: HeimdallConfig) -> int:
     return 0
 
 
-def cmd_daemon(args: argparse.Namespace, config: HeimdallConfig) -> int:
+def cmd_daemon(args: argparse.Namespace, config: BeornConfig) -> int:
     """Run as background daemon — scan on schedule, auto-apply security."""
-    from heimdall.scanner import full_scan
-    from heimdall.security import full_security_scan
-    from heimdall.policy import get_auto_applicable, should_auto_apply_now
-    from heimdall.updater import apply_updates
-    from heimdall.reporter import send_report
+    from beorn.scanner import full_scan
+    from beorn.security import full_security_scan
+    from beorn.policy import get_auto_applicable, should_auto_apply_now
+    from beorn.updater import apply_updates
+    from beorn.reporter import send_report, poll_command
 
-    print(f"Heimdall daemon starting — {config.hostname} ({config.role})")
+    print(f"Beorn daemon starting — {config.hostname} ({config.role})")
     print(f"  Update scan every {config.schedule.update_scan_hours}h")
     print(f"  Security scan every {config.schedule.security_scan_hours}h")
     print(f"  Report every {config.schedule.report_hours}h")
+    print(f"  Command poll every 5m")
     print(f"  Maintenance window: {config.policy.maintenance_hour}:00")
     print()
 
@@ -159,6 +208,14 @@ def cmd_daemon(args: argparse.Namespace, config: HeimdallConfig) -> int:
             now = time.time()
             scan_result = None
             sec_result = None
+
+            # Command poll — check for instructions from Mithrandir
+            cmd = poll_command(config)
+            if cmd:
+                try:
+                    _execute_command(cmd, config)
+                except Exception as e:
+                    print(f"[{_ts()}] Command execution failed: {e}")
 
             # Update scan
             if now - last_update_scan >= update_interval:
@@ -202,7 +259,7 @@ def cmd_daemon(args: argparse.Namespace, config: HeimdallConfig) -> int:
         return 0
 
 
-def cmd_init(args: argparse.Namespace, config: HeimdallConfig) -> int:
+def cmd_init(args: argparse.Namespace, config: BeornConfig) -> int:
     """Create config file interactively."""
     ensure_dirs()
 
@@ -241,7 +298,7 @@ def cmd_init(args: argparse.Namespace, config: HeimdallConfig) -> int:
 
     CONFIG_PATH.write_text(content)
     print(f"\nConfig written to {CONFIG_PATH}")
-    print("Edit it to fine-tune settings, then run: heimdall scan")
+    print("Edit it to fine-tune settings, then run: beorn scan")
 
     return 0
 
@@ -284,15 +341,15 @@ security:
 def main() -> None:
     """Main CLI entry point."""
     parser = argparse.ArgumentParser(
-        prog="heimdall",
-        description="Heimdall — lightweight security & update agent",
+        prog="beorn",
+        description="Beorn — lightweight security & update agent",
     )
     parser.add_argument(
-        "--version", action="version", version=f"heimdall {__version__}",
+        "--version", action="version", version=f"beorn {__version__}",
     )
     parser.add_argument(
         "--config", type=Path, default=None,
-        help="Path to config file (default: ~/.config/heimdall/config.yaml)",
+        help="Path to config file (default: ~/.config/beorn/config.yaml)",
     )
 
     sub = parser.add_subparsers(dest="command")

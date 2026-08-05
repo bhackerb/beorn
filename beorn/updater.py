@@ -7,8 +7,8 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Optional
 
-from heimdall.config import HeimdallConfig
-from heimdall.scanner import PendingUpdate
+from beorn.config import BeornConfig
+from beorn.scanner import PendingUpdate
 
 
 @dataclass
@@ -55,7 +55,7 @@ def check_disk_space(min_mb: int = 500) -> tuple[bool, str]:
         return False, f"Cannot check disk space: {e}"
 
 
-def hold_packages(config: HeimdallConfig) -> list[str]:
+def hold_packages(config: BeornConfig) -> list[str]:
     """Apply apt-mark hold on configured packages. Returns list of held packages."""
     held: list[str] = []
     if not shutil.which("apt-mark"):
@@ -132,7 +132,7 @@ def apply_apt_updates(packages: list[PendingUpdate]) -> UpdateResult:
     return result
 
 
-def apply_updates(packages: list[PendingUpdate], config: HeimdallConfig) -> UpdateResult:
+def apply_updates(packages: list[PendingUpdate], config: BeornConfig) -> UpdateResult:
     """Apply updates, dispatching by source."""
     # Hold configured packages first
     held = hold_packages(config)

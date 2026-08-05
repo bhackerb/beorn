@@ -1,16 +1,16 @@
 [Unit]
-Description=Heimdall Security Agent
+Description=Beorn Security Agent
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=%i
-ExecStart=/usr/local/bin/heimdall daemon
+ExecStart=/home/%i/.local/bin/beorn daemon
 Restart=on-failure
 RestartSec=60
-Environment=HEIMDALL_API_KEY=
-Environment=HEIMDALL_ENGRAM_SECRET=
+Environment=BEORN_API_KEY=
+Environment=BEORN_ENGRAM_SECRET=
 
 [Install]
 WantedBy=multi-user.target

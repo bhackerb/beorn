@@ -10,16 +10,16 @@ from typing import Any, Optional
 
 import requests
 
-from heimdall.config import HeimdallConfig, STATE_DIR
-from heimdall.scanner import ScanResult
-from heimdall.security import SecurityReport
+from beorn.config import BeornConfig, STATE_DIR
+from beorn.scanner import ScanResult
+from beorn.security import SecurityReport
 
 
 REPORT_DIR = STATE_DIR / "reports"
 
 
 def _build_report(
-    config: HeimdallConfig,
+    config: BeornConfig,
     scan: ScanResult | None = None,
     security: SecurityReport | None = None,
 ) -> dict[str, Any]:
@@ -28,7 +28,7 @@ def _build_report(
         "hostname": config.hostname,
         "role": config.role,
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "agent": "heimdall",
+        "agent": "beorn",
         "version": "0.1.0",
     }
 
@@ -71,12 +71,12 @@ def _build_report(
 
 
 def _build_engram_text(
-    config: HeimdallConfig,
+    config: BeornConfig,
     scan: ScanResult | None = None,
     security: SecurityReport | None = None,
 ) -> str:
     """Build a human-readable text for Engram ingestion."""
-    lines = [f"[HEIMDALL] {config.hostname} ({config.role}) — {datetime.now().strftime('%Y-%m-%d %H:%M')}"]
+    lines = [f"[BEORN] {config.hostname} ({config.role}) — {datetime.now().strftime('%Y-%m-%d %H:%M')}"]
 
     if scan:
         lines.append(f"Updates: {scan.summary()}")
@@ -94,7 +94,7 @@ def _build_engram_text(
 
 
 def report_to_mithrandir(
-    config: HeimdallConfig,
+    config: BeornConfig,
     scan: ScanResult | None = None,
     security: SecurityReport | None = None,
 ) -> tuple[bool, str]:
@@ -102,7 +102,7 @@ def report_to_mithrandir(
     if not config.mithrandir.api_key:
         return False, "No API key configured"
 
-    url = f"{config.mithrandir.url.rstrip('/')}/api/heimdall/report"
+    url = f"{config.mithrandir.url.rstrip('/')}/api/beorn/report"
     payload = _build_report(config, scan, security)
 
     try:
@@ -123,7 +123,7 @@ def report_to_mithrandir(
 
 
 def report_to_engram(
-    config: HeimdallConfig,
+    config: BeornConfig,
     scan: ScanResult | None = None,
     security: SecurityReport | None = None,
 ) -> tuple[bool, str]:
@@ -144,7 +144,7 @@ def report_to_engram(
                 "content": text,
                 "source_type": "agent",
                 "source_agent": "claude",
-                "tags": ["heimdall", "security", config.hostname],
+                "tags": ["beorn", "security", config.hostname],
             },
         },
         "id": int(time.time()),
@@ -167,8 +167,28 @@ def report_to_engram(
         return False, f"Failed to reach Engram: {e}"
 
 
+def poll_command(config: BeornConfig) -> dict | None:
+    """Poll Mithrandir for a pending command. Returns command dict or None."""
+    if not config.mithrandir.api_key or not config.mithrandir.url:
+        return None
+
+    url = f"{config.mithrandir.url.rstrip('/')}/api/beorn/command/{config.hostname}"
+    try:
+        resp = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {config.mithrandir.api_key}"},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            return data.get("command")
+        return None
+    except requests.RequestException:
+        return None
+
+
 def save_local_report(
-    config: HeimdallConfig,
+    config: BeornConfig,
     scan: ScanResult | None = None,
     security: SecurityReport | None = None,
 ) -> Path:
@@ -182,7 +202,7 @@ def save_local_report(
 
 
 def send_report(
-    config: HeimdallConfig,
+    config: BeornConfig,
     scan: ScanResult | None = None,
     security: SecurityReport | None = None,
 ) -> list[str]:

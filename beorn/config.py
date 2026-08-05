@@ -11,7 +11,7 @@ from typing import Any
 import yaml
 
 
-CONFIG_DIR = Path.home() / ".config" / "heimdall"
+CONFIG_DIR = Path.home() / ".config" / "beorn"
 CONFIG_PATH = CONFIG_DIR / "config.yaml"
 STATE_DIR = CONFIG_DIR / "state"
 
@@ -51,7 +51,7 @@ class SecurityConfig:
 
 
 @dataclass
-class HeimdallConfig:
+class BeornConfig:
     hostname: str = ""
     role: str = "workstation"
     mithrandir: MithrandirConfig = field(default_factory=MithrandirConfig)
@@ -71,10 +71,10 @@ def _merge_dataclass(dc: Any, data: dict[str, Any]) -> None:
             setattr(dc, key, value)
 
 
-def load_config(path: Path | None = None) -> HeimdallConfig:
+def load_config(path: Path | None = None) -> BeornConfig:
     """Load configuration from YAML file, falling back to defaults."""
     path = path or CONFIG_PATH
-    cfg = HeimdallConfig()
+    cfg = BeornConfig()
 
     if not path.exists():
         return cfg
@@ -96,9 +96,9 @@ def load_config(path: Path | None = None) -> HeimdallConfig:
         _merge_dataclass(cfg.security, raw["security"])
 
     # Environment overrides (useful for systemd)
-    if env_key := os.environ.get("HEIMDALL_API_KEY"):
+    if env_key := os.environ.get("BEORN_API_KEY"):
         cfg.mithrandir.api_key = env_key
-    if env_secret := os.environ.get("HEIMDALL_ENGRAM_SECRET"):
+    if env_secret := os.environ.get("BEORN_ENGRAM_SECRET"):
         cfg.mithrandir.engram_secret = env_secret
 
     return cfg

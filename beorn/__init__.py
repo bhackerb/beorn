@@ -1,4 +1,4 @@
-"""Heimdall — lightweight security & update agent for Linux machines.
+"""Beorn — lightweight security & update agent for Linux machines.
 
 Watches over your systems and reports back to Mithrandir.
 """

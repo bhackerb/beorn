@@ -6,11 +6,11 @@ import fnmatch
 from datetime import datetime
 from typing import Optional
 
-from heimdall.config import HeimdallConfig
-from heimdall.scanner import PendingUpdate, ScanResult, UpdateType
+from beorn.config import BeornConfig
+from beorn.scanner import PendingUpdate, ScanResult, UpdateType
 
 
-def is_held(update: PendingUpdate, config: HeimdallConfig) -> bool:
+def is_held(update: PendingUpdate, config: BeornConfig) -> bool:
     """Check if a package matches any hold pattern."""
     for pattern in config.policy.hold_packages:
         if fnmatch.fnmatch(update.package, pattern):
@@ -18,13 +18,13 @@ def is_held(update: PendingUpdate, config: HeimdallConfig) -> bool:
     return False
 
 
-def in_maintenance_window(config: HeimdallConfig) -> bool:
+def in_maintenance_window(config: BeornConfig) -> bool:
     """Check if we're currently in the maintenance window."""
     now = datetime.now()
     return now.hour == config.policy.maintenance_hour
 
 
-def get_auto_applicable(scan: ScanResult, config: HeimdallConfig) -> list[PendingUpdate]:
+def get_auto_applicable(scan: ScanResult, config: BeornConfig) -> list[PendingUpdate]:
     """Return the list of updates that policy allows to auto-apply.
 
     Rules:
@@ -45,14 +45,14 @@ def get_auto_applicable(scan: ScanResult, config: HeimdallConfig) -> list[Pendin
     return applicable
 
 
-def should_auto_apply_now(config: HeimdallConfig) -> bool:
+def should_auto_apply_now(config: BeornConfig) -> bool:
     """Determine if auto-apply should run right now based on policy."""
     if not config.policy.auto_security:
         return False
     return in_maintenance_window(config)
 
 
-def classify_scan(scan: ScanResult, config: HeimdallConfig) -> dict[str, list[PendingUpdate]]:
+def classify_scan(scan: ScanResult, config: BeornConfig) -> dict[str, list[PendingUpdate]]:
     """Classify all updates into action categories."""
     result: dict[str, list[PendingUpdate]] = {
         "auto_apply": [],
