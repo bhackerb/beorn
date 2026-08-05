@@ -9,8 +9,6 @@ User=%i
 ExecStart=/home/%i/.local/bin/beorn daemon
 Restart=on-failure
 RestartSec=60
-Environment=HEIMDALL_API_KEY=
-Environment=HEIMDALL_ENGRAM_SECRET=
 
 [Install]
 WantedBy=multi-user.target

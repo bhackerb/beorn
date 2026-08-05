@@ -5,7 +5,7 @@ Lightweight security and update agent for Linux machines. Scans for pending upda
 ## Quick Install
 
 ```bash
-pip install git+https://github.com/bhackerb/heimdall.git
+pip install git+https://github.com/bhackerb/beorn.git
 beorn init
 beorn scan
 ```
@@ -13,7 +13,7 @@ beorn scan
 Or one-line:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/bhackerb/heimdall/main/scripts/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/bhackerb/beorn/main/scripts/install.sh | bash
 ```
 
 ## Upgrading from Heimdall
@@ -21,7 +21,7 @@ curl -sSL https://raw.githubusercontent.com/bhackerb/heimdall/main/scripts/insta
 If you are already running the legacy Heimdall agent, you can upgrade to Beorn using the automated migration script. This will migrate your configuration, identity, and systemd services.
 
 ```bash
-git clone https://github.com/bhackerb/heimdall.git beorn_temp && \
+git clone https://github.com/bhackerb/beorn.git beorn_temp && \
 cd beorn_temp && \
 chmod +x scripts/migrate.sh && \
 ./scripts/migrate.sh && \
@@ -44,7 +44,7 @@ Key settings:
 | `schedule.update_scan_hours` | 6 | Update scan interval |
 | `schedule.security_scan_hours` | 12 | Security audit interval |
 
-Environment overrides: `HEIMDALL_API_KEY`, `HEIMDALL_ENGRAM_SECRET`.
+Environment overrides: `BEORN_API_KEY`, `BEORN_ENGRAM_SECRET`.
 
 ## Commands
 
@@ -75,6 +75,10 @@ Beorn reports to two endpoints:
 2. **Engram** (`brain_ingest` via HTTP MCP) — human-readable summary logged as episodic memory with tags `[beorn, security, <hostname>]`. Requires `mithrandir.engram_secret` in config.
 
 Reports are always saved locally to `~/.config/beorn/state/reports/` as fallback.
+
+When command polling is enabled, Beorn uses the transitional
+`/api/heimdall/command` compatibility endpoint until Mithrandir completes its
+endpoint migration.
 
 ## Architecture
 
