@@ -227,7 +227,41 @@ def require_protocol2_claim(cmd: dict, config: BeornConfig) -> None:
         raise PatchCommandError(f"{cmd.get('command')} refused: command hostname does not match this host")
 
 
-_VERSION = re.compile(r"^(?:(\d+):)?([A-Za-z0-9.+~:-]+?)(?:-([A-Za-z0-9.+~]+))?$")
+_UPSTREAM_CHARS = frozenset("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.+~-:")
+_REVISION_CHARS = _UPSTREAM_CHARS - {"-", ":"}
+
+
+def parse_debian_version(version: object) -> tuple[int, str, str]:
+    """(epoch, upstream, revision) following dpkg's parseversion rules. Raises ValueError.
+
+    Rejects empty or whitespace-bearing strings, a non-numeric epoch, an empty
+    revision after the last '-' (for example '1.2-'), an upstream that does
+    not start with a digit, and characters outside dpkg's allowed sets.
+    """
+    if not isinstance(version, str) or not version or any(c.isspace() for c in version):
+        raise ValueError(f"unparseable Debian version: {str(version)[:60]!r}")
+    epoch, sep, rest = version.partition(":")
+    if not sep:
+        epoch, rest = "0", version
+    elif not epoch or not (epoch.isascii() and epoch.isdigit()):
+        raise ValueError(f"unparseable Debian version epoch: {version[:60]!r}")
+    upstream, hyphen, revision = rest.rpartition("-")
+    if not hyphen:
+        upstream, revision = rest, ""
+    elif not revision:
+        raise ValueError(f"empty Debian revision: {version[:60]!r}")
+    if (not upstream or upstream[0] not in "0123456789" or not set(upstream) <= _UPSTREAM_CHARS
+            or not set(revision) <= _REVISION_CHARS):
+        raise ValueError(f"unparseable Debian version: {version[:60]!r}")
+    return int(epoch), upstream, revision
+
+
+def valid_debian_version(version: object) -> bool:
+    try:
+        parse_debian_version(version)
+    except ValueError:
+        return False
+    return True
 
 
 def _order(c: str) -> int:
@@ -271,13 +305,7 @@ def _verrevcmp(a: str, b: str) -> int:
 
 def compare_debian_versions(a: str, b: str) -> int:
     """Negative, zero or positive like dpkg --compare-versions. Raises ValueError if malformed."""
-    parsed = []
-    for version in (a, b):
-        match = _VERSION.fullmatch(version or "")
-        if not match or not match.group(2)[0].isdigit():
-            raise ValueError(f"unparseable Debian version: {version[:60]!r}")
-        parsed.append((int(match.group(1) or 0), match.group(2), match.group(3) or ""))
-    (ea, ua, ra), (eb, ub, rb) = parsed
+    (ea, ua, ra), (eb, ub, rb) = parse_debian_version(a), parse_debian_version(b)
     if ea != eb:
         return ea - eb
     return _verrevcmp(ua, ub) or _verrevcmp(ra, rb)

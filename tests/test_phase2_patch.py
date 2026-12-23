@@ -887,7 +887,7 @@ class SimulationRegressionTests(HermeticCase):
 
     def test_unparseable_version_refused(self):
         problems = updater.assess_simulation("Inst alloy [1.0] (garbage!! Debian [amd64])\n", self.config, set())
-        self.assertTrue(problems and "cannot compare versions" in problems[0], problems)
+        self.assertTrue(problems and problems[0].startswith("invalid version for alloy"), problems)
 
     def test_non_routine_conf_line_refused(self):
         problems = updater.assess_simulation(inst("alloy") + "Conf postgresql-16:amd64 (16 Debian [amd64])\n", self.config, set())
@@ -1061,6 +1061,149 @@ class ClaimRegressionTests(HermeticCase):
         self.config.policy.hold_packages = []
         cli._execute_command({"command": "hold", "args": "nodejs"}, self.config)
         self.assertEqual(self.config.policy.hold_packages, ["nodejs"])
+
+
+# ---------------------------------------------------------------------------
+# Round-2 review regressions (Codex review of 8de9bfa)
+# ---------------------------------------------------------------------------
+
+class ShrunkBatchRegressionTests(HermeticCase):
+    """Round 2, finding 1: the installed batch must be the simulated batch."""
+
+    def apply(self, *names):
+        return updater.apply_routine_apt_packages([apt_update(n) for n in names], self.config, sleep=lambda s: None)
+
+    def test_shrunk_batch_resimulated_and_refused(self):
+        # Batch of 3: loki already current. The 2-package batch alone pulls systemd.
+        self.runner.simulate[("alloy", "grafana", "loki")] = (inst("alloy") + inst("grafana"), "", 0)
+        self.runner.simulate[("alloy", "grafana")] = (
+            inst("alloy") + inst("grafana") + "Inst systemd:amd64 [257] (258 Debian [amd64])\n", "", 0)
+        result = self.apply("alloy", "grafana", "loki")
+        self.assertFalse(result.success)
+        self.assertEqual(self.runner.real_installs(), [])
+        self.assertIn(["sudo", "apt-get", "install", "--simulate", "-y", "--only-upgrade", "--no-remove", "--",
+                       "alloy", "grafana"], self.runner.simulations())
+        self.assertTrue(any("reduced batch unsafe" in line and "systemd:amd64" in line for line in result.log))
+
+    def test_shrunk_batch_resimulated_and_installed_when_safe(self):
+        self.runner.simulate[("alloy", "grafana", "loki")] = (inst("alloy") + inst("grafana"), "", 0)
+        result = self.apply("alloy", "grafana", "loki")
+        self.assertTrue(result.success, result.log)
+        self.assertEqual(result.applied, ["alloy", "grafana"])
+        self.assertEqual(self.runner.simulations()[-1][-2:], ["alloy", "grafana"])
+        self.assertEqual(self.runner.real_installs(), [REAL_INSTALL_PREFIX + ["alloy", "grafana"]])
+
+    def test_repeated_shrinking_converges(self):
+        self.runner.simulate[("a1", "a2", "a3")] = (inst("a1") + inst("a2"), "", 0)
+        self.runner.simulate[("a1", "a2")] = (inst("a1"), "", 0)
+        result = self.apply("a1", "a2", "a3")
+        self.assertTrue(result.success, result.log)
+        self.assertEqual(result.applied, ["a1"])
+        self.assertEqual(self.runner.real_installs(), [REAL_INSTALL_PREFIX + ["a1"]])
+
+    def test_non_convergence_fails_closed(self):
+        names = [f"p{i}" for i in range(6)]
+        # Every simulation changes all but the last target, so it never converges in 4 passes.
+        self.runner.default_simulate = lambda batch: ("".join(inst(n) for n in batch[:-1]), "", 0)
+        result = self.apply(*names)
+        self.assertFalse(result.success)
+        self.assertEqual(self.runner.real_installs(), [])
+        self.assertTrue(any("did not converge" in line for line in result.log))
+
+
+class ParserRegressionTests(HermeticCase):
+    """Round 2, finding 2: whitespace-general markers and strict version syntax."""
+
+    def test_tab_separated_markers(self):
+        cases = {
+            "Conf\tsystemd (258 Debian [amd64])\n": "touches restart-sensitive package systemd",
+            "Inst\tsystemd [257] (258 Debian [amd64])\n": "touches restart-sensitive package systemd",
+            "Inst  docker-ce\t[1] (2 Docker [amd64])\n": "touches restart-sensitive package docker-ce",
+            "Remv\tlibold [1]\n": "removes libold",
+            "Purg\t\tlibold [1]\n": "removes libold",
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertIn(expected, updater.assess_simulation(line, self.config, set()))
+
+    def test_tab_separated_inst_counts_as_change(self):
+        plan = updater.parse_simulation("Inst\talloy\t[1.0]\t(1.1 Debian [amd64])\n")
+        self.assertEqual(plan.changed_targets(), {"alloy"})
+
+    def test_malformed_versions_refused(self):
+        cases = [
+            "Inst alloy [1.0] (1.2- Debian [amd64])\n",        # trailing '-': empty revision
+            "Inst newdep (bad!! Debian [amd64])\n",             # new dependency, no [old]
+            "Inst newdep (abc Debian [amd64])\n",               # upstream must start with a digit
+            "Inst alloy [1.0-] (1.1 Debian [amd64])\n",         # malformed old version
+            "Conf alloy (1.2- Debian [amd64])\n",
+        ]
+        for line in cases:
+            with self.subTest(line=line):
+                problems = updater.assess_simulation(line, self.config, set())
+                self.assertTrue(any(p.startswith("invalid version") for p in problems), problems)
+
+    def test_debian_version_syntax(self):
+        for good in ("1.0", "1:2.3-4+deb13u1", "2.0~rc1", "1.0-a-b", "0"):
+            self.assertTrue(policy.valid_debian_version(good), good)
+        for bad in ("1.2-", "bad!!", "1:", ":1.0", "x:1.0", "a1.0", "1.0-1:2", "1.0 ", "", None):
+            self.assertFalse(policy.valid_debian_version(bad), bad)
+
+
+class FixBrokenEvidenceRegressionTests(HermeticCase):
+    """Round 2, finding 2: apt-fix-broken needs recognized changes or a confirmed zero-change summary."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (
+            mock.patch("beorn.scanner.full_scan", return_value=scan_with()),
+            mock.patch("beorn.security.full_security_scan", return_value=None),
+            mock.patch("beorn.reporter.send_report", return_value=[]),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fix(self):
+        return cli._execute_command(self.claimed("apt-fix-broken"), self.config)
+
+    def test_empty_or_garbage_output_refused(self):
+        for output in ("", "NOTE: This is only a simulation!\n", "Something unexpected happened\n",
+                       "1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"):
+            self.runner.fix_simulate = (output, "", 0)
+            with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, "no recognized change"):
+                self.fix()
+        self.assertEqual(self.runner.real_installs(), [])
+
+    def test_confirmed_zero_change_is_noop(self):
+        self.runner.fix_simulate = (
+            "NOTE: This is only a simulation!\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", "", 0)
+        self.assertIn("no-op", self.fix())
+        self.assertEqual(self.runner.real_installs(), [])
+        self.assertIn(["dpkg", "--audit"], self.runner.calls)
+
+    def test_zero_change_with_dirty_audit_fails(self):
+        self.runner.fix_simulate = ("0 upgraded, 0 newly installed, 0 to remove and 3 not upgraded.\n", "", 0)
+        self.runner.audit = ("half configured: alloy\n", "", 1)
+        with self.assertRaisesRegex(RuntimeError, "dpkg --audit"):
+            self.fix()
+        self.assertEqual(self.runner.real_installs(), [])
+
+    def test_recognized_conf_only_repair_runs(self):
+        self.runner.fix_simulate = ("Conf libfoo1 (1.1 Debian [amd64])\n", "", 0)
+        self.assertIn("apt-get -f completed", self.fix())
+        self.assertEqual(len(self.runner.real_installs()), 1)
+
+
+class ScannerLocaleRegressionTests(unittest.TestCase):
+    """Round 2, follow-up: scanner subprocesses run with the C locale."""
+
+    def test_scanner_run_uses_c_locale(self):
+        from beorn import scanner
+        done = SimpleNamespace(returncode=0, stdout="Listing...\n", stderr="")
+        with mock.patch("subprocess.run", return_value=done) as run:
+            self.assertEqual(scanner._run(["apt", "list", "--upgradable"]), ("Listing...\n", "", 0))
+        env = run.call_args.kwargs["env"]
+        self.assertEqual((env["LC_ALL"], env["LANG"]), ("C", "C"))
 
 
 if __name__ == "__main__":

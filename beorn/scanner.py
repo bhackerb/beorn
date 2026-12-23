@@ -93,8 +93,10 @@ def _classify_update(package: str, repository: str) -> UpdateType:
 def _run(cmd: list[str], timeout: int = 30) -> tuple[str, str, int]:
     """Run a command and return (stdout, stderr, returncode)."""
     try:
+        # Locale-stable output: apt list and friends are parsed as C/English.
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
         )
         return result.stdout, result.stderr, result.returncode
     except FileNotFoundError:

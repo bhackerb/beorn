@@ -278,9 +278,11 @@ _LOAD_STATES = {"loaded", "not-found", "bad-setting", "error", "merged", "masked
 _ENABLED_STATES = ("enabled", "enabled-runtime")
 _NO_DOWNGRADES = ["-o", "APT::Get::Allow-Downgrades=false"]
 
-_SIM_INST = re.compile(r"^Inst (\S+)(?: \[([^\]]+)\])? \((\S+)(?: .*)?\)(?: \[[^\]]*\])?$")
-_SIM_CONF = re.compile(r"^Conf (\S+) \((\S+)(?: .*)?\)$")
-_SIM_REMOVE = re.compile(r"^(Remv|Purg) (\S+)")
+_SIM_INST = re.compile(r"^Inst\s+(\S+)(?:\s+\[([^\]]+)\])?\s+\((\S+)(?:\s.*)?\)(?:\s+\[[^\]]*\])?$")
+_SIM_CONF = re.compile(r"^Conf\s+(\S+)\s+\((\S+)(?:\s.*)?\)$")
+_SIM_REMOVE = re.compile(r"^(Remv|Purg)\s+(\S+)")
+_SIM_SUMMARY = re.compile(r"^(\d+) upgraded, (\d+) newly installed, (\d+) to remove\b")
+_MAX_SIMULATION_PASSES = 4
 
 
 class ProbeError(RuntimeError):
@@ -290,9 +292,10 @@ class ProbeError(RuntimeError):
 @dataclass
 class SimulationPlan:
     installs: dict[str, tuple[str, str]] = field(default_factory=dict)  # name -> (old, new)
-    configures: list[str] = field(default_factory=list)
+    configures: dict[str, str] = field(default_factory=dict)  # name -> version
     removals: list[str] = field(default_factory=list)
     unrecognized: list[str] = field(default_factory=list)
+    zero_change: bool = False  # apt printed "0 upgraded, 0 newly installed, 0 to remove"
 
     def changed_targets(self) -> set[str]:
         """Bare names that the transaction would actually install or upgrade."""
@@ -305,7 +308,11 @@ def parse_simulation(stdout: str) -> SimulationPlan:
     plan = SimulationPlan()
     for raw in stdout.splitlines():
         line = raw.strip()
-        word = line.split(" ", 1)[0]
+        words = line.split(None, 1)
+        word = words[0] if words else ""
+        summary = _SIM_SUMMARY.match(line)
+        if summary:
+            plan.zero_change = summary.groups() == ("0", "0", "0")
         if word == "Inst":
             match = _SIM_INST.fullmatch(line)
             if match:
@@ -315,7 +322,7 @@ def parse_simulation(stdout: str) -> SimulationPlan:
         elif word == "Conf":
             match = _SIM_CONF.fullmatch(line)
             if match:
-                plan.configures.append(match.group(1))
+                plan.configures[match.group(1)] = match.group(2)
             else:
                 plan.unrecognized.append(line[:120])
         elif word in ("Remv", "Purg"):
@@ -332,13 +339,19 @@ def assess_simulation(stdout: str, config: BeornConfig, system_holds: set[str]) 
     (qualified or bare name), including transitive dependencies; any
     transaction line that cannot be parsed.
     """
-    from beorn.policy import compare_debian_versions, is_held_name, tier_for
+    from beorn.policy import compare_debian_versions, is_held_name, tier_for, valid_debian_version
 
     plan = parse_simulation(stdout)
     problems: list[str] = [f"removes {name}" for name in plan.removals]
     problems += [f"unrecognized transaction line: {line}" for line in plan.unrecognized]
+    versions = [(name, new) for name, (_, new) in plan.installs.items()]
+    versions += [(name, old) for name, (old, _) in plan.installs.items() if old]
+    versions += list(plan.configures.items())
+    for name, version in versions:
+        if not valid_debian_version(version):
+            problems.append(f"invalid version for {name}: {version[:40]}")
     for name, (old, new) in plan.installs.items():
-        if old:
+        if old and valid_debian_version(old) and valid_debian_version(new):
             try:
                 if compare_debian_versions(new, old) < 0:
                     problems.append(f"downgrades {name} {old} -> {new}")
@@ -526,15 +539,30 @@ def apply_routine_apt_packages(
             return result
 
     # Install and report only what the simulation shows apt would change.
-    changing = plan.changed_targets()
-    unchanged = [n for n in applicable if n not in changing]
-    if unchanged:
+    # `plan` always comes from simulating exactly `applicable`. When dropping
+    # unchanged targets shrinks the list, the smaller batch is a different
+    # transaction: re-simulate it and repeat until the simulated batch is the
+    # installed batch, or fail closed after a bounded number of passes.
+    for _ in range(_MAX_SIMULATION_PASSES):
+        changing = plan.changed_targets()
+        unchanged = [n for n in applicable if n not in changing]
+        if not unchanged:
+            break
         result.skipped.extend(unchanged)
         result.log.append(f"Pre-flight: no change simulated, skipped: {', '.join(unchanged)}")
-    applicable = [n for n in applicable if n in changing]
-    if not applicable:
-        result.success = True
-        result.log.append("No-op: simulation shows no package change")
+        applicable = [n for n in applicable if n in changing]
+        if not applicable:
+            result.success = True
+            result.log.append("No-op: simulation shows no package change")
+            return result
+        again_safe, again_problems, plan, _, _ = _simulate_install(applicable, config, system_holds)
+        if not again_safe:
+            result.log.append("REFUSED: reduced batch unsafe: " + "; ".join(again_problems)[:240])
+            result.skipped.extend(applicable)
+            return result
+    else:
+        result.log.append("REFUSED: simulated batch did not converge on the install list")
+        result.skipped.extend(applicable)
         return result
 
     try:
@@ -602,6 +630,14 @@ def remediate_apt_fix_broken(config: BeornConfig) -> str:
     problems = assess_simulation(stdout, config, system_holds)
     if problems:
         raise RuntimeError("apt-fix-broken refused: " + "; ".join(problems)[:260])
+    plan = parse_simulation(stdout)
+    if not plan.installs and not plan.configures:
+        if not plan.zero_change:
+            raise RuntimeError("apt-fix-broken refused: simulation shows no recognized change or zero-change summary")
+        ok, msg = dpkg_audit()
+        if not ok:
+            raise RuntimeError(f"apt-fix-broken no-op but {msg}")
+        return f"apt-fix-broken no-op: simulation shows nothing to repair; {msg}"
     _, stderr, rc = _run(
         ["sudo", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-remove",
          *_NO_DOWNGRADES, "-o", "Dpkg::Options::=--force-confold", "-f"],

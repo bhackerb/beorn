@@ -97,7 +97,7 @@ These commands run only from a protocol-2 claim for this host: a non-empty
 string `id` and `claimToken`, `state: "claimed"` and `hostname` equal to the
 configured hostname. Anything else is refused before any package work. All
 apt, dpkg and systemctl calls run with `LC_ALL=C` so their output parses the
-same way on every host.
+same way on every host; the update scanner does the same.
 
 **`install-packages`** (`packages`: 1-40 unique apt names, `windowOnly`: bool).
 Beorn re-checks everything on the host before installing:
@@ -117,12 +117,18 @@ Beorn re-checks everything on the host before installing:
   any architecture of a package (`libfoo:i386`) blocks every form of its name.
   Nothing eligible is a clean no-op.
 - `apt-get install --simulate --only-upgrade --no-remove --` must show no
-  `Remv`/`Purg` line, no downgrade (Debian version order), no unparseable
-  transaction line, and no `Inst` or `Conf` of a non-routine or held package,
-  including transitive dependencies. On a failed or unsafe batch, packages are
-  simulated one at a time and the safe subset must pass again as one batch.
-  Only targets the final simulation actually upgrades are installed and
-  reported as applied; a simulation with no change is a no-op.
+  `Remv`/`Purg` line, no downgrade (Debian version order), no version that
+  fails dpkg's syntax rules (checked on every `Inst` and `Conf` version,
+  including new dependencies), no unparseable transaction line, and no `Inst`
+  or `Conf` of a non-routine or held package, including transitive
+  dependencies. Markers are matched on any whitespace. On a failed or unsafe
+  batch, packages are simulated one at a time and the safe subset must pass
+  again as one batch.
+- Only targets the simulation actually upgrades are installed and reported as
+  applied. When dropping unchanged targets shrinks the batch, the smaller
+  batch is simulated again (up to 4 passes) until the simulated batch is
+  exactly the batch to install; otherwise the command is refused. A
+  simulation with no change is a no-op.
 - The install keeps `--only-upgrade --no-remove`,
   `APT::Get::Allow-Downgrades=false` and `--force-confold`.
 - Core units (`mithrandir.service`, `engram-http.service`,
@@ -138,7 +144,7 @@ Beorn re-checks everything on the host before installing:
 | Command | Action |
 |---------|--------|
 | `dpkg-configure` | `dpkg --configure -a`, then `dpkg --audit` must be clean; fresh report |
-| `apt-fix-broken` | `apt-get -f --no-remove` only when its simulation (checked like an install, with fresh holds) removes or downgrades nothing and touches no non-routine or held package; then `dpkg --audit`; fresh report |
+| `apt-fix-broken` | `apt-get -f --no-remove` only when its simulation (checked like an install, with fresh holds) shows recognized `Inst`/`Conf` lines and removes, downgrades or touches nothing non-routine or held; then `dpkg --audit`; fresh report. A confirmed `0 upgraded, 0 newly installed, 0 to remove` summary is a no-op that only runs `dpkg --audit`. Empty or unrecognized simulation output is refused |
 | `wait-for-lock` | Waits up to 90 s (5 s polls) for `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock` and `/var/lib/apt/lists/lock`. Reads `/proc/locks` by inode, because dpkg and apt use POSIX locks that `flock` cannot see and the lock files are root-only, so this never takes the locks. If `/proc/locks` is unreadable it tries a non-blocking `lockf` and `flock` on each file and releases them at once; a file it cannot open counts as locked |
 | `clean-package-cache` | `apt-get clean`, then logs free disk space |
 | `refresh-package-lists` | `apt-get update`, fresh scan and report |
