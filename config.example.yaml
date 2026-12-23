@@ -27,6 +27,10 @@ policy:
     - "postgresql-*"
     - "docker-ce"
   maintenance_hour: 3       # Apply updates at 3 AM (local time)
+  # Sentinel window-only installs (install-packages windowOnly=true), local hours [start, end)
+  patch_window_start_hour: 2
+  patch_window_end_hour: 6
+  reboot_policy_path: ""    # optional: Mithrandir config/reboot-policy.json; its window wins
 
 # Security settings
 security:

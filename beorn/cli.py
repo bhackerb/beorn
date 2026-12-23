@@ -22,6 +22,7 @@ from beorn.config import (
     ensure_dirs,
     load_config,
 )
+from beorn.policy import REMEDIATION_COMMANDS
 
 
 REBOOT_REQUIRED_FILE = "/var/run/reboot-required"
@@ -355,6 +356,12 @@ def _execute_command(cmd: dict, config: BeornConfig) -> str:
                 "success": True, "summary": lambda self="": "no targets"
             })(), [])
 
+    elif command == "install-packages":
+        outcome = _run_install_packages(cmd, config)
+
+    elif command in REMEDIATION_COMMANDS:
+        outcome = _run_remediation(cmd, config)
+
     elif command == "enable-auto-security":
         update_config_policy(auto_security=True)
         config.policy.auto_security = True
@@ -380,6 +387,121 @@ def _execute_command(cmd: dict, config: BeornConfig) -> str:
     else:
         raise ValueError(f"Unknown command: {command}")
     return outcome
+
+
+def _report_best_effort(config: BeornConfig, scan_result=None) -> None:
+    """Send a fresh report; a reporting failure never changes a command outcome."""
+    from beorn.scanner import full_scan
+    from beorn.security import full_security_scan
+    from beorn.reporter import send_report
+
+    try:
+        if scan_result is None:
+            scan_result = full_scan()
+        for message in send_report(config, scan_result, full_security_scan(config)):
+            print(f"[{_ts()}]   {message}")
+    except Exception as e:
+        print(f"[{_ts()}] Report after command failed: {str(e)[:200]}")
+
+
+def _run_install_packages(cmd: dict, config: BeornConfig, now=None) -> str:
+    """Sentinel routine-tier install (protocol 2). Raises so the receipt fails.
+
+    Host-side defense in depth: strict payload and tier validation, the
+    host-local window for windowOnly batches, a fresh apt scan, holds, and
+    unsafe-transaction refusal before anything is installed.
+    """
+    from types import SimpleNamespace
+    from beorn.policy import in_patch_window, is_held, patch_window, validate_install_payload
+    from beorn.scanner import full_scan
+    from beorn.updater import apply_routine_apt_packages
+
+    requested, window_only = validate_install_payload(cmd)
+    if window_only and not in_patch_window(config, now):
+        start, end = patch_window(config)
+        raise RuntimeError(f"install-packages refused: windowOnly outside host window {start:02d}:00-{end:02d}:00")
+
+    scan_result = full_scan()
+    if scan_result.errors:
+        _report_best_effort(config, scan_result)
+        raise RuntimeError("install-packages refused: scan incomplete: " + "; ".join(scan_result.errors)[:200])
+    manager = getattr(scan_result, "native_manager", "apt")
+    if manager != "apt":
+        _report_best_effort(config, scan_result)
+        raise RuntimeError(f"install-packages refused: native package manager {manager} is not apt")
+
+    pending = {u.package: u for u in scan_result.updates if u.source == "apt"}
+    applicable, held, not_pending = [], [], []
+    for name in requested:
+        update = pending.get(name)
+        if update is None:
+            not_pending.append(name)
+        elif is_held(update, config):
+            held.append(name)
+        else:
+            applicable.append(update)
+    notes = []
+    if held:
+        notes.append(f"held, skipped: {', '.join(held)}")
+    if not_pending:
+        notes.append(f"not pending, skipped: {', '.join(not_pending)}")
+    for note in notes:
+        print(f"[{_ts()}] install-packages {note}")
+
+    if not applicable:
+        summary = "install-packages no-op: no eligible pending candidates" + (f" ({'; '.join(notes)})" if notes else "")
+        _persist_apply_result("install-packages", SimpleNamespace(
+            applied=[], skipped=held + not_pending, failed=[], log=[summary], success=True,
+            summary=lambda: "no targets",
+        ), [])
+        _report_best_effort(config)
+        return summary[:300]
+
+    print(f"[{_ts()}] install-packages: {len(applicable)} routine apt package(s): {', '.join(u.package for u in applicable)}")
+    result = apply_routine_apt_packages(applicable, config)
+    result.skipped.extend(held + not_pending)
+    result.log.extend(notes)
+    for line in result.log:
+        print(f"[{_ts()}]   {line}")
+    _persist_apply_result("install-packages", result, applicable)
+    _report_best_effort(config)
+    summary = f"install-packages: {result.summary()}"
+    if result.health:
+        summary += f"; {result.health}"
+    if not result.success:
+        refusal = next((line for line in result.log if line.startswith(("REFUSED", "ABORT", "apt-get"))), "")
+        raise RuntimeError((summary + (f"; {refusal}" if refusal else ""))[:300])
+    return summary[:300]
+
+
+def _run_remediation(cmd: dict, config: BeornConfig) -> str:
+    """One typed remediation (protocol 2). No args, no packages, no free text."""
+    from beorn.policy import validate_remediation_payload
+    from beorn.scanner import full_scan
+    from beorn import updater
+
+    command = validate_remediation_payload(cmd)
+    if command == "dpkg-configure":
+        try:
+            return updater.remediate_dpkg_configure()
+        finally:
+            _report_best_effort(config)
+    if command == "apt-fix-broken":
+        try:
+            return updater.remediate_apt_fix_broken(config)
+        finally:
+            _report_best_effort(config)
+    if command == "wait-for-lock":
+        return updater.wait_for_package_locks()
+    if command == "clean-package-cache":
+        return updater.clean_package_cache()
+    # refresh-package-lists
+    outcome = updater.refresh_package_lists()
+    scan_result = full_scan()
+    _report_best_effort(config, scan_result)
+    if scan_result.errors:
+        raise RuntimeError("package lists refreshed but scan incomplete: " + "; ".join(scan_result.errors)[:200])
+    return f"{outcome}; {scan_result.summary()}"
 
 
 def _handle_command_cycle(cmd, config):

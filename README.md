@@ -41,6 +41,9 @@ Key settings:
 | `policy.auto_security` | true | Auto-apply security updates |
 | `policy.maintenance_hour` | 3 | Hour (local) to apply updates |
 | `policy.hold_packages` | nvidia, kernel, pg, docker | Never auto-update these |
+| `policy.patch_window_start_hour` | 2 | Start (local hour) of the Sentinel window-only install window |
+| `policy.patch_window_end_hour` | 6 | End (exclusive) of that window |
+| `policy.reboot_policy_path` | "" | Optional path to Mithrandir `config/reboot-policy.json`; its `window` wins, and an unreadable or invalid file refuses window-only installs |
 | `schedule.update_scan_hours` | 6 | Update scan interval |
 | `schedule.security_scan_hours` | 12 | Security audit interval |
 
@@ -79,6 +82,49 @@ Reports are always saved locally to `~/.config/beorn/state/reports/` as fallback
 When command polling is enabled, Beorn uses the transitional
 `/api/heimdall/command` compatibility endpoint until Mithrandir completes its
 endpoint migration.
+
+## Sentinel patch commands (protocol 2)
+
+Mithrandir's Sentinel pilot queues typed commands only; they carry no `args`
+and no model text. Every outcome is acknowledged on `/ack` with a receipt
+(`success: false` and a concise summary on any refusal or failure). See
+Mithrandir `docs/plans/sentinel-patch-autonomy.md` for the server side.
+
+**`install-packages`** (`packages`: 1-40 unique apt names, `windowOnly`: bool).
+Beorn re-checks everything on the host before installing:
+
+- Names must match `^[a-z0-9][a-z0-9.+-]{0,127}$` and must not end in `-`
+  (apt reads a trailing minus as "remove"). Any invalid, duplicate or
+  non-routine name refuses the whole batch. The non-routine tiers in
+  `beorn/policy.py` mirror Mithrandir `config/patch-policy.json`.
+- `windowOnly: true` runs only inside the host-local patch window (02:00-06:00
+  by default, see the policy settings above).
+- A fresh scan must be complete and apt-based. Requested names are intersected
+  with pending apt candidates; held packages (config `hold_packages` or
+  `apt-mark showhold`) and names that are not pending are skipped. Nothing
+  eligible is a clean no-op.
+- `apt-get install --simulate --only-upgrade --no-remove --` must show no
+  `Remv`/`Purg` line and no `Inst` of a non-routine or held package, including
+  transitive dependencies. On a failed or unsafe batch, packages are simulated
+  one at a time and the safe subset must pass again as one batch.
+- The install keeps `--only-upgrade --no-remove` and `--force-confold`.
+- Afterwards `dpkg --audit` must be clean, and `mithrandir.service`,
+  `engram-http.service` and `postgresql.service` must still be active if they
+  were active before (an enabled unit that is now `failed` also counts as
+  degraded). The result goes to `last_apply.json` and a fresh report.
+
+**Remediations** (no `args`, no `packages`):
+
+| Command | Action |
+|---------|--------|
+| `dpkg-configure` | `dpkg --configure -a`, then `dpkg --audit` must be clean; fresh report |
+| `apt-fix-broken` | `apt-get -f --no-remove` only when its simulation removes nothing and touches no non-routine or held package; then `dpkg --audit`; fresh report |
+| `wait-for-lock` | Waits up to 90 s for the dpkg and apt list locks. Reads `/proc/locks` (dpkg/apt use POSIX locks that `flock` cannot see, and the lock files are root-only) and never takes the locks itself |
+| `clean-package-cache` | `apt-get clean`, then logs free disk space |
+| `refresh-package-lists` | `apt-get update`, fresh scan and report |
+
+Tests: `python3 -m unittest discover -s tests -v` (hermetic; no apt, dpkg,
+sudo, systemctl or HTTP).
 
 ## Architecture
 

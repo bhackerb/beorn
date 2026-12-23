@@ -48,6 +48,13 @@ class PolicyConfig:
     # False to disable; reports still include pending_reboot_hours so the
     # operator gets a Discord ping at the 72h stale threshold either way.
     auto_reboot: bool = True
+    # Host-local window [start, end) for Sentinel window-only installs
+    # (install-packages with windowOnly=true). Matches Mithrandir's
+    # config/reboot-policy.json default. When reboot_policy_path names that
+    # file, its "window" wins; an unreadable or invalid file fails closed.
+    patch_window_start_hour: int = 2
+    patch_window_end_hour: int = 6
+    reboot_policy_path: str = ""
 
 
 @dataclass
