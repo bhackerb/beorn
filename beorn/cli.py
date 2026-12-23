@@ -22,7 +22,7 @@ from beorn.config import (
     ensure_dirs,
     load_config,
 )
-from beorn.policy import REMEDIATION_COMMANDS
+from beorn.policy import REMEDIATION_COMMANDS, require_protocol2_claim
 
 
 REBOOT_REQUIRED_FILE = "/var/run/reboot-required"
@@ -357,9 +357,11 @@ def _execute_command(cmd: dict, config: BeornConfig) -> str:
             })(), [])
 
     elif command == "install-packages":
+        require_protocol2_claim(cmd, config)
         outcome = _run_install_packages(cmd, config)
 
     elif command in REMEDIATION_COMMANDS:
+        require_protocol2_claim(cmd, config)
         outcome = _run_remediation(cmd, config)
 
     elif command == "enable-auto-security":
@@ -404,20 +406,21 @@ def _report_best_effort(config: BeornConfig, scan_result=None) -> None:
         print(f"[{_ts()}] Report after command failed: {str(e)[:200]}")
 
 
-def _run_install_packages(cmd: dict, config: BeornConfig, now=None) -> str:
+def _run_install_packages(cmd: dict, config: BeornConfig, clock=datetime.now) -> str:
     """Sentinel routine-tier install (protocol 2). Raises so the receipt fails.
 
     Host-side defense in depth: strict payload and tier validation, the
-    host-local window for windowOnly batches, a fresh apt scan, holds, and
-    unsafe-transaction refusal before anything is installed.
+    host-local window for windowOnly batches (checked at start and again
+    just before the real install), a fresh apt scan, fresh fail-closed
+    holds, and unsafe-transaction refusal before anything is installed.
     """
     from types import SimpleNamespace
-    from beorn.policy import in_patch_window, is_held, patch_window, validate_install_payload
+    from beorn.policy import fresh_system_holds, in_patch_window, is_held_name, patch_window, validate_install_payload
     from beorn.scanner import full_scan
     from beorn.updater import apply_routine_apt_packages
 
     requested, window_only = validate_install_payload(cmd)
-    if window_only and not in_patch_window(config, now):
+    if window_only and not in_patch_window(config, clock()):
         start, end = patch_window(config)
         raise RuntimeError(f"install-packages refused: windowOnly outside host window {start:02d}:00-{end:02d}:00")
 
@@ -430,13 +433,14 @@ def _run_install_packages(cmd: dict, config: BeornConfig, now=None) -> str:
         _report_best_effort(config, scan_result)
         raise RuntimeError(f"install-packages refused: native package manager {manager} is not apt")
 
+    system_holds = fresh_system_holds()
     pending = {u.package: u for u in scan_result.updates if u.source == "apt"}
     applicable, held, not_pending = [], [], []
     for name in requested:
         update = pending.get(name)
         if update is None:
             not_pending.append(name)
-        elif is_held(update, config):
+        elif is_held_name(name, config, system_holds):
             held.append(name)
         else:
             applicable.append(update)
@@ -458,7 +462,8 @@ def _run_install_packages(cmd: dict, config: BeornConfig, now=None) -> str:
         return summary[:300]
 
     print(f"[{_ts()}] install-packages: {len(applicable)} routine apt package(s): {', '.join(u.package for u in applicable)}")
-    result = apply_routine_apt_packages(applicable, config)
+    window_check = (lambda: in_patch_window(config, clock())) if window_only else None
+    result = apply_routine_apt_packages(applicable, config, system_holds=system_holds, window_check=window_check)
     result.skipped.extend(held + not_pending)
     result.log.extend(notes)
     for line in result.log:

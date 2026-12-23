@@ -29,6 +29,10 @@ from beorn.policy import PatchCommandError  # noqa: E402
 from beorn.scanner import PendingUpdate, ScanResult  # noqa: E402
 
 MITHRANDIR_POLICY = Path("/home/ben/testies/Mithrandir/config/patch-policy.json")
+ORIGINAL_RUN = updater._run
+ORIGINAL_FRESH_HOLDS = policy.fresh_system_holds
+REAL_INSTALL_PREFIX = ["sudo", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--only-upgrade",
+                       "--no-remove", "-o", "APT::Get::Allow-Downgrades=false", "-o", "Dpkg::Options::=--force-confold", "--"]
 
 
 def _forbidden(*args, **kwargs):
@@ -63,23 +67,29 @@ class FakeRunner:
         self.update_result = ("", "", 0)
         self.clean_result = ("", "", 0)
         self.audit = ("", "", 0)
-        self.units_before = {u: ("active", "enabled") for u in updater.CORE_UNITS}
-        self.units_after: dict[str, list[str]] = {}
+        # unit -> (LoadState, ActiveState, UnitFileState) before the install
+        self.units_before = {u: ("loaded", "active", "enabled") for u in updater.CORE_UNITS}
+        self.units_after: dict[str, list[str]] = {}       # ActiveState sequence after install
+        self.enabled_after: dict[str, str] = {}           # UnitFileState after install
+        self.probe_fail: dict[tuple[str, str], tuple[str, str, int]] = {}  # (phase, unit) -> raw result
         self.installed = False
+        self.on_simulate = None  # hook(names) called before each install simulation
 
     def __call__(self, cmd, timeout=300):
         cmd = list(cmd)
         self.calls.append(cmd)
-        if cmd[:2] == ["systemctl", "is-active"]:
-            unit = cmd[2]
-            if self.installed and unit in self.units_after and self.units_after[unit]:
-                states = self.units_after[unit]
-                state = states.pop(0) if len(states) > 1 else states[0]
-                return state + "\n", "", 0 if state == "active" else 3
-            state = self.units_before[unit][0]
-            return state + "\n", "", 0 if state == "active" else 3
-        if cmd[:2] == ["systemctl", "is-enabled"]:
-            return self.units_before[cmd[2]][1] + "\n", "", 0
+        if cmd[:3] == ["systemctl", "show", "--property=LoadState,ActiveState,UnitFileState"]:
+            unit = cmd[3]
+            phase = "after" if self.installed else "before"
+            if (phase, unit) in self.probe_fail:
+                return self.probe_fail[(phase, unit)]
+            load, active, enabled = self.units_before[unit]
+            if self.installed:
+                states = self.units_after.get(unit)
+                if states:
+                    active = states.pop(0) if len(states) > 1 else states[0]
+                enabled = self.enabled_after.get(unit, enabled)
+            return f"LoadState={load}\nActiveState={active}\nUnitFileState={enabled}\n", "", 0
         if cmd[:2] == ["dpkg", "--audit"]:
             return self.audit
         if cmd == ["sudo", "apt-get", "update", "-qq"]:
@@ -90,6 +100,8 @@ class FakeRunner:
             return self.fix_simulate
         if cmd[:4] == ["sudo", "apt-get", "install", "--simulate"]:
             names = tuple(cmd[cmd.index("--") + 1:])
+            if self.on_simulate:
+                self.on_simulate(names)
             if names in self.simulate:
                 return self.simulate[names]
             if self.default_simulate:
@@ -119,6 +131,7 @@ class HermeticCase(unittest.TestCase):
         self.assertTrue(Path(beorn.__file__).resolve().is_relative_to(REPO), "tests must import the repo Beorn")
         self.runner = FakeRunner()
         self.system_holds: set[str] = set()
+        self.holds_error = None
         self.config = BeornConfig(hostname="testhost")
         self.config.policy.hold_packages = ["held-by-config*"]
         self.config.mithrandir.api_key = ""
@@ -132,11 +145,24 @@ class HermeticCase(unittest.TestCase):
             mock.patch.object(updater, "_run", self.runner),
             mock.patch.object(updater, "check_disk_space", return_value=(True, "9000MB free on /")),
             mock.patch.object(policy, "_system_held_packages", side_effect=lambda: set(self.system_holds)),
+            mock.patch.object(policy, "fresh_system_holds", side_effect=self.fresh_holds),
             mock.patch.object(cli, "print", create=True),
+            mock.patch.object(cli, "STATE_DIR", Path(self.tmp.name) / "home-state"),
+            mock.patch.object(cli, "LAST_APPLY_FILE", Path(self.tmp.name) / "home-state" / "last_apply.json"),
+            mock.patch.object(cli, "REBOOT_STATE_FILE", Path(self.tmp.name) / "home-state" / "reboot_state.json"),
+            mock.patch.object(cli, "MAINTENANCE_STATE_FILE", Path(self.tmp.name) / "home-state" / "maintenance_state.json"),
         ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def fresh_holds(self):
+        if self.holds_error:
+            raise PatchCommandError(self.holds_error)
+        return set(self.system_holds)
+
+    def claimed(self, command, **fields):
+        return {"id": "c1", "claimToken": "t1", "state": "claimed", "hostname": "testhost", "command": command, **fields}
 
 
 # ---------------------------------------------------------------------------
@@ -228,8 +254,7 @@ class PayloadValidationTests(unittest.TestCase):
 
 class WindowTests(HermeticCase):
     def cmd(self, window_only=True):
-        return {"id": "c1", "claimToken": "t1", "command": "install-packages",
-                "packages": ["alloy"], "windowOnly": window_only}
+        return self.claimed("install-packages", packages=["alloy"], windowOnly=window_only)
 
     def run_at(self, hour, minute=0, window_only=True):
         now = datetime(2026, 12, 22, hour, minute)
@@ -238,7 +263,7 @@ class WindowTests(HermeticCase):
                 mock.patch("beorn.reporter.send_report", return_value=[]), \
                 mock.patch.object(cli, "_persist_apply_result"):
             try:
-                return cli._run_install_packages(self.cmd(window_only), self.config, now=now), scan
+                return cli._run_install_packages(self.cmd(window_only), self.config, clock=lambda: now), scan
             except RuntimeError as e:
                 return e, scan
 
@@ -292,21 +317,21 @@ class WindowTests(HermeticCase):
 
 class SimulationAssessmentTests(HermeticCase):
     def test_clean_simulation_is_safe(self):
-        self.assertEqual(updater.assess_simulation(inst("alloy") + inst("liballoy1"), self.config), [])
+        self.assertEqual(updater.assess_simulation(inst("alloy") + inst("liballoy1"), self.config, set()), [])
 
     def test_transitive_non_routine_refused(self):
-        problems = updater.assess_simulation(inst("alloy") + inst("postgresql-16"), self.config)
+        problems = updater.assess_simulation(inst("alloy") + inst("postgresql-16"), self.config, set())
         self.assertEqual(problems, ["touches restart-sensitive package postgresql-16"])
-        problems = updater.assess_simulation("Inst libsystemd0:amd64 [257] (258 Debian [amd64])\n", self.config)
-        self.assertEqual(problems, ["touches restart-sensitive package libsystemd0"])
+        problems = updater.assess_simulation("Inst libsystemd0:amd64 [257] (258 Debian [amd64])\n", self.config, set())
+        self.assertEqual(problems, ["touches restart-sensitive package libsystemd0:amd64"])
 
     def test_removal_refused(self):
-        self.assertEqual(updater.assess_simulation(inst("alloy") + "Remv foo [1.0]\n", self.config), ["removes foo"])
-        self.assertEqual(updater.assess_simulation("Purg bar [1.0]\n", self.config), ["removes bar"])
+        self.assertEqual(updater.assess_simulation(inst("alloy") + "Remv foo [1.0]\n", self.config, set()), ["removes foo"])
+        self.assertEqual(updater.assess_simulation("Purg bar [1.0]\n", self.config, set()), ["removes bar"])
 
     def test_held_transitive_refused(self):
         self.system_holds = {"nodejs"}
-        problems = updater.assess_simulation(inst("nodejs") + inst("held-by-config-lib"), self.config)
+        problems = updater.assess_simulation(inst("nodejs") + inst("held-by-config-lib"), self.config, {"nodejs"})
         self.assertEqual(problems, ["touches held package nodejs", "touches held package held-by-config-lib"])
 
 
@@ -326,9 +351,7 @@ class ApplyRoutineTests(HermeticCase):
         self.assertIn(["sudo", "apt-get", "update", "-qq"], self.runner.calls)
         self.assertEqual(self.runner.simulations(), [[
             "sudo", "apt-get", "install", "--simulate", "-y", "--only-upgrade", "--no-remove", "--", "alloy", "grafana"]])
-        self.assertEqual(self.runner.real_installs(), [[
-            "sudo", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--only-upgrade", "--no-remove",
-            "-o", "Dpkg::Options::=--force-confold", "--", "alloy", "grafana"]])
+        self.assertEqual(self.runner.real_installs(), [REAL_INSTALL_PREFIX + ["alloy", "grafana"]])
         self.assertIn(["dpkg", "--audit"], self.runner.calls)
 
     def test_transitive_non_routine_partitions_out(self):
@@ -431,7 +454,7 @@ class ApplyRoutineTests(HermeticCase):
         self.assertFalse(self.apply("alloy").success)
 
     def test_absent_unit_ignored(self):
-        self.runner.units_before["postgresql.service"] = ("inactive", "not-found")
+        self.runner.units_before["postgresql.service"] = ("not-found", "inactive", "")
         self.runner.units_after["postgresql.service"] = ["inactive"]
         self.assertTrue(self.apply("alloy").success)
 
@@ -454,7 +477,7 @@ class InstallHandlerTests(HermeticCase):
             self.addCleanup(p.stop)
 
     def run_cmd(self, packages, scan):
-        cmd = {"id": "c1", "claimToken": "t1", "command": "install-packages", "packages": packages, "windowOnly": False}
+        cmd = self.claimed("install-packages", packages=packages, windowOnly=False)
         with mock.patch("beorn.scanner.full_scan", return_value=scan):
             return cli._execute_command(cmd, self.config)
 
@@ -496,7 +519,7 @@ class InstallHandlerTests(HermeticCase):
 
     def test_non_routine_refused_before_scan(self):
         with mock.patch("beorn.scanner.full_scan") as scan, self.assertRaises(PatchCommandError):
-            cli._execute_command({"command": "install-packages", "packages": ["alloy", "systemd"], "windowOnly": False}, self.config)
+            cli._execute_command(self.claimed("install-packages", packages=["alloy", "systemd"], windowOnly=False), self.config)
         scan.assert_not_called()
         self.assertEqual(self.runner.calls, [])
 
@@ -525,7 +548,7 @@ class RemediationTests(HermeticCase):
             self.addCleanup(p.stop)
 
     def execute(self, command, **extra):
-        return cli._execute_command({"id": "r1", "claimToken": "t", "command": command, **extra}, self.config)
+        return cli._execute_command(self.claimed(command, **extra), self.config)
 
     def test_dpkg_configure(self):
         self.assertIn("dpkg --audit clean", self.execute("dpkg-configure"))
@@ -575,7 +598,7 @@ class RemediationTests(HermeticCase):
         self.assertEqual(self.runner.simulations(), [["sudo", "apt-get", "install", "--simulate", "-y", "--no-remove", "-f"]])
         self.assertEqual(self.runner.real_installs(), [[
             "sudo", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-remove",
-            "-o", "Dpkg::Options::=--force-confold", "-f"]])
+            "-o", "APT::Get::Allow-Downgrades=false", "-o", "Dpkg::Options::=--force-confold", "-f"]])
         self.assertIn(["dpkg", "--audit"], self.runner.calls)
         self.assertEqual(len(self.reports), 1)
 
@@ -686,6 +709,7 @@ class CommandCycleTests(HermeticCase):
         self.acks = []
         self.ack_ok = True
         for p in (
+            mock.patch.object(cli, "STATE_DIR", state),
             mock.patch.object(cli, "MAINTENANCE_STATE_FILE", state / "maintenance_state.json"),
             mock.patch.object(cli, "LAST_APPLY_FILE", state / "last_apply.json"),
             mock.patch.object(cli, "REBOOT_STATE_FILE", state / "reboot_state.json"),
@@ -766,10 +790,277 @@ class CommandCycleTests(HermeticCase):
         cli._handle_command_cycle_unlocked(cmd, self.config)
         self.assertEqual(self.acks[-1][:2], ("cmd-3", False))
         self.assertIn("removes libbar", self.acks[-1][2])
-        cmd = {"id": "cmd-4", "claimToken": "claim-4", "command": "refresh-package-lists", "packages": ["alloy"]}
+        cmd = {"id": "cmd-4", "claimToken": "claim-4", "command": "refresh-package-lists", "state": "claimed",
+               "hostname": "testhost", "packages": ["alloy"]}
         cli._handle_command_cycle_unlocked(cmd, self.config)
         self.assertEqual(self.acks[-1][:2], ("cmd-4", False))
         self.assertEqual(self.outbox(), [])
+
+
+# ---------------------------------------------------------------------------
+# Review regressions (Codex review of 3cfd53b)
+# ---------------------------------------------------------------------------
+
+class HoldRegressionTests(HermeticCase):
+    """Finding 1: architecture-qualified holds and failed apt-mark showhold."""
+
+    def test_arch_qualified_config_hold_blocks_qualified_inst(self):
+        self.config.policy.hold_packages = ["libfoo:i386"]
+        problems = updater.assess_simulation("Inst libfoo:i386 [1.0] (1.1 Debian [i386])\n", self.config, set())
+        self.assertEqual(problems, ["touches held package libfoo:i386"])
+
+    def test_arch_qualified_system_hold_blocks_both_forms(self):
+        for sim in ("Inst libbar:i386 [1.0] (1.1 Debian [i386])\n", "Inst libbar [1.0] (1.1 Debian [amd64])\n"):
+            with self.subTest(sim=sim):
+                self.assertTrue(updater.assess_simulation(sim, self.config, {"libbar:i386"}))
+        self.assertTrue(updater.assess_simulation("Inst libbaz:amd64 [1.0] (1.1 Debian [amd64])\n", self.config, {"libbaz"}))
+
+    def test_is_held_name_forms(self):
+        self.config.policy.hold_packages = ["libq:i386", "pat-*"]
+        self.assertTrue(policy.is_held_name("libq", self.config, set()))
+        self.assertTrue(policy.is_held_name("libq:i386", self.config, set()))
+        self.assertTrue(policy.is_held_name("pat-x:amd64", self.config, set()))
+        self.assertTrue(policy.is_held_name("sys", self.config, {"sys:arm64"}))
+        self.assertFalse(policy.is_held_name("other", self.config, {"sys:arm64"}))
+
+    def test_install_uses_fresh_holds_not_cache(self):
+        # The 60 s cache says "no holds"; the fresh query says nodejs is held.
+        self.system_holds = {"nodejs"}
+        with mock.patch.object(policy, "_system_held_packages", return_value=set()), \
+                mock.patch("beorn.scanner.full_scan", return_value=scan_with("alloy", "nodejs")), \
+                mock.patch("beorn.security.full_security_scan", return_value=None), \
+                mock.patch("beorn.reporter.send_report", return_value=[]):
+            cli._execute_command(self.claimed("install-packages", packages=["alloy", "nodejs"], windowOnly=False), self.config)
+        self.assertEqual(self.runner.real_installs(), [REAL_INSTALL_PREFIX + ["alloy"]])
+
+    def test_showhold_failure_refuses_install_and_fix_broken(self):
+        self.holds_error = "apt-mark showhold failed (rc=1)"
+        with mock.patch("beorn.scanner.full_scan", return_value=scan_with("alloy")), \
+                mock.patch("beorn.security.full_security_scan", return_value=None), \
+                mock.patch("beorn.reporter.send_report", return_value=[]):
+            with self.assertRaisesRegex(PatchCommandError, "showhold failed"):
+                cli._execute_command(self.claimed("install-packages", packages=["alloy"], windowOnly=False), self.config)
+            with self.assertRaisesRegex(PatchCommandError, "showhold failed"):
+                cli._execute_command(self.claimed("apt-fix-broken"), self.config)
+        self.assertEqual(self.runner.real_installs(), [])
+        self.assertEqual(self.runner.simulations(), [])
+
+    def test_apply_without_holds_fetches_fresh_and_fails_closed(self):
+        self.holds_error = "apt-mark showhold unavailable: TimeoutExpired"
+        result = updater.apply_routine_apt_packages([apt_update("alloy")], self.config)
+        self.assertFalse(result.success)
+        self.assertEqual(self.runner.calls, [])
+
+    def test_fresh_system_holds_fails_closed(self):
+        import subprocess
+        ok = SimpleNamespace(returncode=0, stdout="nodejs\nlibfoo:i386\n", stderr="")
+        with mock.patch("subprocess.run", return_value=ok) as run:
+            self.assertEqual(ORIGINAL_FRESH_HOLDS(), {"nodejs", "libfoo:i386"})
+        self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+        for effect in (SimpleNamespace(returncode=1, stdout="", stderr="E"),
+                       OSError("no apt-mark"), subprocess.TimeoutExpired("apt-mark", 15)):
+            kwargs = {"side_effect": effect} if isinstance(effect, BaseException) else {"return_value": effect}
+            with self.subTest(effect=type(effect).__name__), mock.patch("subprocess.run", **kwargs):
+                with self.assertRaises(PatchCommandError):
+                    ORIGINAL_FRESH_HOLDS()
+
+
+class SimulationRegressionTests(HermeticCase):
+    """Finding 2: downgrades, Conf lines, unrecognized output, zero-change runs, locale."""
+
+    def apply(self, *names):
+        return updater.apply_routine_apt_packages([apt_update(n) for n in names], self.config, sleep=lambda s: None)
+
+    def test_downgrade_refused(self):
+        problems = updater.assess_simulation("Inst alloy [2.0] (1.0 Debian [amd64])\n", self.config, set())
+        self.assertEqual(problems, ["downgrades alloy 2.0 -> 1.0"])
+        self.runner.default_simulate = lambda names: ("Inst alloy [2.0] (1.0 Debian [amd64])\n", "", 0)
+        result = self.apply("alloy")
+        self.assertFalse(result.success)
+        self.assertEqual(self.runner.real_installs(), [])
+
+    def test_debian_version_ordering(self):
+        for old, new in (("1.0~rc1", "1.0"), ("1.0-1", "1.0-1+deb13u1"), ("2.0", "1:1.0"), ("278", "278+deb13u1")):
+            with self.subTest(old=old, new=new):
+                self.assertEqual(updater.assess_simulation(f"Inst a [{old}] ({new} D [amd64])\n", self.config, set()), [])
+        self.assertTrue(updater.assess_simulation("Inst a [1.0] (1.0~rc1 D [amd64])\n", self.config, set()))
+
+    def test_unparseable_version_refused(self):
+        problems = updater.assess_simulation("Inst alloy [1.0] (garbage!! Debian [amd64])\n", self.config, set())
+        self.assertTrue(problems and "cannot compare versions" in problems[0], problems)
+
+    def test_non_routine_conf_line_refused(self):
+        problems = updater.assess_simulation(inst("alloy") + "Conf postgresql-16:amd64 (16 Debian [amd64])\n", self.config, set())
+        self.assertEqual(problems, ["touches restart-sensitive package postgresql-16:amd64"])
+
+    def test_held_conf_line_refused(self):
+        problems = updater.assess_simulation("Conf nodejs:amd64 (20 Debian [amd64])\n", self.config, {"nodejs"})
+        self.assertEqual(problems, ["touches held package nodejs:amd64"])
+
+    def test_unrecognized_transaction_line_refused(self):
+        for line in ("Inst\n", "Inst alloy garbage\n", "Conf alloy\n"):
+            with self.subTest(line=line):
+                self.assertTrue(updater.assess_simulation(line, self.config, set()))
+
+    def test_zero_change_simulation_is_noop(self):
+        for output in ("", "NOTE: This is only a simulation!\n0 upgraded, 0 newly installed\n"):
+            self.runner.calls.clear()
+            self.runner.default_simulate = lambda names, out=output: (out, "", 0)
+            with self.subTest(output=output):
+                result = self.apply("alloy")
+                self.assertTrue(result.success)
+                self.assertEqual(result.applied, [])
+                self.assertIn("alloy", result.skipped)
+                self.assertEqual(self.runner.real_installs(), [])
+
+    def test_only_changed_targets_installed_and_reported(self):
+        self.runner.simulate[("alloy", "grafana")] = (inst("alloy"), "", 0)
+        result = self.apply("alloy", "grafana")
+        self.assertEqual(result.applied, ["alloy"])
+        self.assertIn("grafana", result.skipped)
+        self.assertEqual(self.runner.real_installs(), [REAL_INSTALL_PREFIX + ["alloy"]])
+
+    def test_arch_qualified_target_counts_as_changed(self):
+        self.runner.simulate[("alloy",)] = ("Inst alloy:amd64 [1.0] (1.1 Debian [amd64])\n", "", 0)
+        self.assertEqual(self.apply("alloy").applied, ["alloy"])
+
+    def test_run_uses_c_locale(self):
+        done = SimpleNamespace(returncode=0, stdout="out", stderr="")
+        with mock.patch("subprocess.run", return_value=done) as run:
+            self.assertEqual(ORIGINAL_RUN(["dpkg", "--audit"]), ("out", "", 0))
+        env = run.call_args.kwargs["env"]
+        self.assertEqual((env["LC_ALL"], env["LANG"]), ("C", "C"))
+
+    def test_real_install_refuses_downgrades(self):
+        self.apply("alloy")
+        self.assertIn("APT::Get::Allow-Downgrades=false", self.runner.real_installs()[0])
+
+
+class WindowRegressionTests(HermeticCase):
+    """Finding 3: the window closes during scan/simulation; malformed window path."""
+
+    def test_window_closing_during_simulation_blocks_install(self):
+        times = [datetime(2026, 12, 22, 5, 59, 59)]
+        self.runner.on_simulate = lambda names: times.__setitem__(0, datetime(2026, 12, 22, 6, 0, 0))
+        reports = []
+        with mock.patch("beorn.scanner.full_scan", return_value=scan_with("alloy")), \
+                mock.patch("beorn.security.full_security_scan", return_value=None), \
+                mock.patch("beorn.reporter.send_report", side_effect=lambda *a: reports.append(a) or []):
+            with self.assertRaisesRegex(RuntimeError, "patch window closed before install"):
+                cli._run_install_packages(self.claimed("install-packages", packages=["alloy"], windowOnly=True),
+                                          self.config, clock=lambda: times[0])
+        self.assertTrue(self.runner.simulations())
+        self.assertEqual(self.runner.real_installs(), [])
+        snapshot = json.loads((Path(self.tmp.name) / "home-state" / "last_apply.json").read_text())
+        self.assertFalse(snapshot["success"])
+
+    def test_window_recheck_error_fails_closed(self):
+        def boom():
+            raise PatchCommandError("window unreadable")
+        result = updater.apply_routine_apt_packages([apt_update("alloy")], self.config, system_holds=set(),
+                                                    window_check=boom)
+        self.assertFalse(result.success)
+        self.assertEqual(self.runner.real_installs(), [])
+
+    def test_malformed_reboot_policy_path_fails_closed(self):
+        for value in (0, [], "   ", False, {}):
+            self.config.policy.reboot_policy_path = value
+            with self.subTest(value=value), self.assertRaises(PatchCommandError):
+                policy.patch_window(self.config)
+        for value in (None, ""):
+            self.config.policy.reboot_policy_path = value
+            self.assertEqual(policy.patch_window(self.config), (2, 6))
+
+
+class ProbeRegressionTests(HermeticCase):
+    """Finding 4: unavailable systemctl probes and newly enabled failed units."""
+
+    def apply(self):
+        return updater.apply_routine_apt_packages([apt_update("alloy")], self.config, sleep=lambda s: None)
+
+    def test_baseline_probe_timeout_refuses_install(self):
+        self.runner.probe_fail[("before", "engram-http.service")] = ("", "systemctl: timed out after 15s", 124)
+        result = self.apply()
+        self.assertFalse(result.success)
+        self.assertEqual(self.runner.real_installs(), [])
+        self.assertTrue(any("baseline health probe failed" in line for line in result.log))
+
+    def test_baseline_probe_unrecognized_output_refuses_install(self):
+        self.runner.probe_fail[("before", "mithrandir.service")] = ("", "", 0)
+        self.assertFalse(self.apply().success)
+        self.assertEqual(self.runner.real_installs(), [])
+
+    def test_post_install_probe_timeout_fails_health(self):
+        for rc in (124, 127):
+            self.runner.installed = False
+            self.runner.probe_fail = {("after", "postgresql.service"): ("", "systemctl: failed", rc)}
+            with self.subTest(rc=rc):
+                result = self.apply()
+                self.assertFalse(result.success)
+                self.assertFalse(result.healthy)
+                self.assertIn("systemctl probe failed for postgresql.service", result.health)
+
+    def test_newly_enabled_failed_unit_fails_health(self):
+        self.runner.units_before["engram-http.service"] = ("loaded", "inactive", "disabled")
+        self.runner.units_after["engram-http.service"] = ["failed"]
+        self.runner.enabled_after["engram-http.service"] = "enabled"
+        result = self.apply()
+        self.assertFalse(result.success)
+        self.assertIn("engram-http.service failed", result.health)
+
+    def test_disabled_inactive_unit_staying_inactive_is_fine(self):
+        self.runner.units_before["engram-http.service"] = ("loaded", "inactive", "disabled")
+        self.assertTrue(self.apply().success)
+
+
+class ClaimRegressionTests(HermeticCase):
+    """Finding 5: Phase 2 mutations require a protocol-2 claim for this host."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (
+            mock.patch("beorn.scanner.full_scan", return_value=scan_with("alloy")),
+            mock.patch("beorn.security.full_security_scan", return_value=None),
+            mock.patch("beorn.reporter.send_report", return_value=[]),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def bad_claims(self, cmd):
+        missing_token = dict(cmd); del missing_token["claimToken"]
+        missing_id = dict(cmd); del missing_id["id"]
+        return {
+            "missing claimToken": missing_token, "empty claimToken": {**cmd, "claimToken": ""},
+            "missing id": missing_id, "non-string id": {**cmd, "id": 7},
+            "state queued": {**cmd, "state": "queued"}, "state missing": {k: v for k, v in cmd.items() if k != "state"},
+            "wrong hostname": {**cmd, "hostname": "otherhost"},
+        }
+
+    def test_install_requires_claim(self):
+        for label, cmd in self.bad_claims(self.claimed("install-packages", packages=["alloy"], windowOnly=False)).items():
+            with self.subTest(label), self.assertRaisesRegex(PatchCommandError, "refused"):
+                cli._execute_command(cmd, self.config)
+        self.assertEqual(self.runner.calls, [])
+
+    def test_remediations_require_claim(self):
+        for name in policy.REMEDIATION_COMMANDS:
+            for label, cmd in self.bad_claims(self.claimed(name)).items():
+                with self.subTest(name=name, label=label), self.assertRaises(PatchCommandError):
+                    cli._execute_command(cmd, self.config)
+        self.assertEqual(self.runner.calls, [])
+
+    def test_unclaimed_install_cycle_never_executes_or_acks(self):
+        cmd = self.claimed("install-packages", packages=["alloy"], windowOnly=False)
+        del cmd["claimToken"]
+        with mock.patch("beorn.reporter.acknowledge_command") as ack:
+            cli._handle_command_cycle_unlocked(cmd, self.config)
+        ack.assert_not_called()
+        self.assertEqual(self.runner.calls, [])
+
+    def test_manual_commands_keep_legacy_handling(self):
+        self.config.policy.hold_packages = []
+        cli._execute_command({"command": "hold", "args": "nodejs"}, self.config)
+        self.assertEqual(self.config.policy.hold_packages, ["nodejs"])
 
 
 if __name__ == "__main__":

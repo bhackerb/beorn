@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -41,8 +42,10 @@ class UpdateResult:
 def _run(cmd: list[str], timeout: int = 300) -> tuple[str, str, int]:
     """Run a command and return (stdout, stderr, returncode)."""
     try:
+        # Locale-stable output: simulation, audit and probe parsing assume C.
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
         )
         return result.stdout, result.stderr, result.returncode
     except FileNotFoundError:
@@ -270,46 +273,98 @@ PACKAGE_LOCKS = (
     "/var/lib/apt/lists/lock",
 )
 _SETTLING_STATES = ("activating", "reloading", "deactivating", "refreshing")
+_ACTIVE_STATES = {"active", "reloading", "inactive", "failed", "activating", "deactivating", "maintenance", "refreshing"}
+_LOAD_STATES = {"loaded", "not-found", "bad-setting", "error", "merged", "masked", "stub"}
+_ENABLED_STATES = ("enabled", "enabled-runtime")
+_NO_DOWNGRADES = ["-o", "APT::Get::Allow-Downgrades=false"]
+
+_SIM_INST = re.compile(r"^Inst (\S+)(?: \[([^\]]+)\])? \((\S+)(?: .*)?\)(?: \[[^\]]*\])?$")
+_SIM_CONF = re.compile(r"^Conf (\S+) \((\S+)(?: .*)?\)$")
+_SIM_REMOVE = re.compile(r"^(Remv|Purg) (\S+)")
 
 
-def _simulated_name(token: str) -> str:
-    """'libfoo:amd64' -> 'libfoo'."""
-    return token.split(":", 1)[0]
+class ProbeError(RuntimeError):
+    """A health probe could not produce a trustworthy answer."""
 
 
-def assess_simulation(stdout: str, config: BeornConfig) -> list[str]:
+@dataclass
+class SimulationPlan:
+    installs: dict[str, tuple[str, str]] = field(default_factory=dict)  # name -> (old, new)
+    configures: list[str] = field(default_factory=list)
+    removals: list[str] = field(default_factory=list)
+    unrecognized: list[str] = field(default_factory=list)
+
+    def changed_targets(self) -> set[str]:
+        """Bare names that the transaction would actually install or upgrade."""
+        return {name.split(":", 1)[0] for name in self.installs}
+
+
+def parse_simulation(stdout: str) -> SimulationPlan:
+    """Parse apt-get --simulate output (LC_ALL=C). Transaction lines that do
+    not match the expected shape are kept as unrecognized so callers fail closed."""
+    plan = SimulationPlan()
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        word = line.split(" ", 1)[0]
+        if word == "Inst":
+            match = _SIM_INST.fullmatch(line)
+            if match:
+                plan.installs[match.group(1)] = (match.group(2) or "", match.group(3))
+            else:
+                plan.unrecognized.append(line[:120])
+        elif word == "Conf":
+            match = _SIM_CONF.fullmatch(line)
+            if match:
+                plan.configures.append(match.group(1))
+            else:
+                plan.unrecognized.append(line[:120])
+        elif word in ("Remv", "Purg"):
+            match = _SIM_REMOVE.match(line)
+            plan.removals.append(match.group(2) if match else line[:120])
+    return plan
+
+
+def assess_simulation(stdout: str, config: BeornConfig, system_holds: set[str]) -> list[str]:
     """Return the reasons an apt-get --simulate transaction is unsafe (empty = safe).
 
-    Unsafe: any removal or purge, or any install/upgrade that touches a
-    non-routine or held package, including as a transitive dependency.
+    Unsafe: any removal or purge; any downgrade or unparseable version; any
+    install, upgrade or configure that touches a non-routine or held package
+    (qualified or bare name), including transitive dependencies; any
+    transaction line that cannot be parsed.
     """
-    from beorn.policy import is_held_name, tier_for
+    from beorn.policy import compare_debian_versions, is_held_name, tier_for
 
-    problems: list[str] = []
-    for line in stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        action, name = parts[0], _simulated_name(parts[1])
-        if action in ("Remv", "Purg"):
-            problems.append(f"removes {name}")
-        elif action == "Inst":
-            tier = tier_for(name)
-            if tier != "routine":
-                problems.append(f"touches {tier} package {name}")
-            elif is_held_name(name, config):
-                problems.append(f"touches held package {name}")
+    plan = parse_simulation(stdout)
+    problems: list[str] = [f"removes {name}" for name in plan.removals]
+    problems += [f"unrecognized transaction line: {line}" for line in plan.unrecognized]
+    for name, (old, new) in plan.installs.items():
+        if old:
+            try:
+                if compare_debian_versions(new, old) < 0:
+                    problems.append(f"downgrades {name} {old} -> {new}")
+            except ValueError:
+                problems.append(f"cannot compare versions for {name} ({old} -> {new})")
+    touched = list(plan.installs) + [n for n in plan.configures if n not in plan.installs]
+    for name in touched:
+        bare = name.split(":", 1)[0]
+        tier = tier_for(name) if tier_for(name) != "routine" else tier_for(bare)
+        if tier != "routine":
+            problems.append(f"touches {tier} package {name}")
+        elif is_held_name(name, config, system_holds):
+            problems.append(f"touches held package {name}")
     return problems
 
 
-def _simulate_install(names: list[str], config: BeornConfig) -> tuple[bool, list[str], str, str]:
-    """Simulate an only-upgrade, no-remove install. Returns (safe, problems, stdout, stderr)."""
+def _simulate_install(names: list[str], config: BeornConfig, system_holds: set[str]):
+    """Simulate an only-upgrade, no-remove install.
+
+    Returns (safe, problems, plan, stdout, stderr)."""
     cmd = ["sudo", "apt-get", "install", "--simulate", "-y", "--only-upgrade", "--no-remove", "--"] + names
     stdout, stderr, rc = _run(cmd, timeout=120)
-    problems = assess_simulation(stdout, config)
+    problems = assess_simulation(stdout, config, system_holds)
     if rc != 0:
         problems.insert(0, f"simulate rc={rc}: {stderr.strip()[:160]}")
-    return not problems, problems, stdout, stderr
+    return not problems, problems, parse_simulation(stdout), stdout, stderr
 
 
 def dpkg_audit() -> tuple[bool, str]:
@@ -321,42 +376,56 @@ def dpkg_audit() -> tuple[bool, str]:
     return True, "dpkg --audit clean"
 
 
-def _unit_state(unit: str) -> tuple[str, str]:
-    active = _run(["systemctl", "is-active", unit], timeout=15)[0].strip() or "unknown"
-    enabled = _run(["systemctl", "is-enabled", unit], timeout=15)[0].strip() or "unknown"
-    return active, enabled
+def _unit_state(unit: str) -> tuple[str, str, str]:
+    """(LoadState, ActiveState, UnitFileState) from systemctl show. Raises ProbeError."""
+    stdout, stderr, rc = _run(
+        ["systemctl", "show", "--property=LoadState,ActiveState,UnitFileState", unit], timeout=15,
+    )
+    if rc != 0:
+        raise ProbeError(f"systemctl probe failed for {unit} (rc={rc}): {stderr.strip()[:80]}")
+    values = {}
+    for line in stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key.strip()] = value.strip()
+    load, active = values.get("LoadState"), values.get("ActiveState")
+    if load not in _LOAD_STATES or active not in _ACTIVE_STATES or "UnitFileState" not in values:
+        raise ProbeError(f"systemctl probe for {unit} returned unrecognized state")
+    return load, active, values["UnitFileState"]
 
 
-def core_unit_states(units: tuple[str, ...] = CORE_UNITS) -> dict[str, tuple[str, str]]:
-    """Snapshot (is-active, is-enabled) for each core host unit."""
+def core_unit_states(units: tuple[str, ...] = CORE_UNITS) -> dict[str, tuple[str, str, str]]:
+    """Baseline (LoadState, ActiveState, UnitFileState) per core unit. Raises ProbeError."""
     return {unit: _unit_state(unit) for unit in units}
 
 
 def check_core_units(
-    before: dict[str, tuple[str, str]],
+    before: dict[str, tuple[str, str, str]],
     attempts: int = 3,
     interval: float = 5.0,
     sleep=time.sleep,
 ) -> tuple[bool, str]:
     """Compare core units with their pre-install state.
 
-    A unit is degraded when it was active before and is not active now, or
-    when it is enabled and now failed. Missing or deliberately stopped units
-    are ignored. Units still settling are re-read a few times first.
+    Degraded when a unit active before is not active now, or when a unit
+    that is enabled now (re-read after the install) is failed. Units that
+    are absent and stay absent are ignored. A probe error is a failure, not
+    a pass. Settling units are re-read a few times first.
     """
     degraded: list[str] = []
     healthy: list[str] = []
-    for unit, (was_active, enabled) in before.items():
-        expected = was_active == "active"
-        if not expected and enabled != "enabled":
+    for unit, (_, was_active, _) in before.items():
+        try:
+            load, active, enabled = _unit_state(unit)
+            for _ in range(max(0, attempts - 1)):
+                if active not in _SETTLING_STATES:
+                    break
+                sleep(interval)
+                load, active, enabled = _unit_state(unit)
+        except ProbeError as e:
+            degraded.append(str(e))
             continue
-        active, _ = _unit_state(unit)
-        for _ in range(max(0, attempts - 1)):
-            if active not in _SETTLING_STATES:
-                break
-            sleep(interval)
-            active, _ = _unit_state(unit)
-        if (expected and active != "active") or (enabled == "enabled" and active == "failed"):
+        if (was_active == "active" and active != "active") or (enabled in _ENABLED_STATES and active == "failed"):
             degraded.append(f"{unit} {active}")
         elif active == "active":
             healthy.append(unit)
@@ -365,7 +434,7 @@ def check_core_units(
     return True, "core units ok" + (f" ({', '.join(healthy)})" if healthy else "")
 
 
-def post_install_health(before: dict[str, tuple[str, str]], sleep=time.sleep) -> tuple[bool, str]:
+def post_install_health(before: dict[str, tuple[str, str, str]], sleep=time.sleep) -> tuple[bool, str]:
     """dpkg --audit plus core unit comparison. Returns (ok, concise summary)."""
     audit_ok, audit_msg = dpkg_audit()
     units_ok, units_msg = check_core_units(before, sleep=sleep)
@@ -376,16 +445,21 @@ def apply_routine_apt_packages(
     packages: list[PendingUpdate],
     config: BeornConfig,
     sleep=time.sleep,
+    system_holds: Optional[set[str]] = None,
+    window_check=None,
 ) -> UpdateResult:
     """Install already-validated routine apt candidates with unsafe-transaction refusal.
 
     Callers validate names and tiers first. This re-checks every transaction
-    apt would perform: a removal, or a transitive change to a non-routine or
-    held package, is refused. On a failed or unsafe batch, packages are tried
-    one at a time and only individually safe ones go ahead, after the safe
-    subset is re-simulated as one batch. The real install keeps --no-remove.
+    apt would perform (removals, downgrades, non-routine or held packages in
+    Inst or Conf lines, unparseable lines). On a failed or unsafe batch,
+    packages are tried one at a time and the individually safe subset must
+    pass again as one batch. Only targets the final simulation actually
+    upgrades are installed. window_check, when given, is re-evaluated just
+    before the real install. The real install keeps --no-remove and refuses
+    downgrades.
     """
-    from beorn.policy import tier_for
+    from beorn.policy import PatchCommandError, fresh_system_holds, tier_for
 
     result = UpdateResult()
     result.healthy = True
@@ -401,6 +475,13 @@ def apply_routine_apt_packages(
         result.failed = names
         result.log.append("REFUSED: non-routine package in batch: " + ", ".join(unsafe_names))
         return result
+    if system_holds is None:
+        try:
+            system_holds = fresh_system_holds()
+        except PatchCommandError as e:
+            result.failed = names
+            result.log.append(f"REFUSED: {e}")
+            return result
 
     ok, msg = check_disk_space()
     result.log.append(f"Disk check: {msg}")
@@ -415,13 +496,13 @@ def apply_routine_apt_packages(
         result.failed = names
         return result
 
-    safe, problems, sim_stdout, sim_stderr = _simulate_install(names, config)
+    safe, problems, plan, sim_stdout, sim_stderr = _simulate_install(names, config, system_holds)
     applicable = names
     if not safe:
         result.log.append("Pre-flight batch refused: " + "; ".join(problems)[:300])
         applicable = []
         for name in names:
-            one_safe, one_problems, _, _ = _simulate_install([name], config)
+            one_safe, one_problems, _, _, _ = _simulate_install([name], config, system_holds)
             if one_safe:
                 applicable.append(name)
             else:
@@ -435,7 +516,7 @@ def apply_routine_apt_packages(
         if applicable:
             # Individually safe packages can still combine into an unsafe
             # transaction; the subset must pass as the exact batch installed.
-            again_safe, again_problems, _, _ = _simulate_install(applicable, config)
+            again_safe, again_problems, plan, _, _ = _simulate_install(applicable, config, system_holds)
             if not again_safe:
                 result.log.append("REFUSED: safe subset unsafe as a batch: " + "; ".join(again_problems)[:240])
                 result.skipped.extend(applicable)
@@ -444,10 +525,39 @@ def apply_routine_apt_packages(
             result.log.append("REFUSED: no package passed the unsafe-transaction pre-flight")
             return result
 
-    before = core_unit_states()
+    # Install and report only what the simulation shows apt would change.
+    changing = plan.changed_targets()
+    unchanged = [n for n in applicable if n not in changing]
+    if unchanged:
+        result.skipped.extend(unchanged)
+        result.log.append(f"Pre-flight: no change simulated, skipped: {', '.join(unchanged)}")
+    applicable = [n for n in applicable if n in changing]
+    if not applicable:
+        result.success = True
+        result.log.append("No-op: simulation shows no package change")
+        return result
+
+    try:
+        before = core_unit_states()
+    except ProbeError as e:
+        result.failed = applicable
+        result.log.append(f"REFUSED: baseline health probe failed: {e}")
+        return result
+
+    if window_check is not None:
+        try:
+            still_open = bool(window_check())
+        except Exception as e:  # unreadable window source fails closed
+            still_open = False
+            result.log.append(f"Window recheck failed: {str(e)[:120]}")
+        if not still_open:
+            result.skipped.extend(applicable)
+            result.log.append("REFUSED: patch window closed before install")
+            return result
+
     cmd = [
         "sudo", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y",
-        "--only-upgrade", "--no-remove", "-o", "Dpkg::Options::=--force-confold", "--",
+        "--only-upgrade", "--no-remove", *_NO_DOWNGRADES, "-o", "Dpkg::Options::=--force-confold", "--",
     ] + applicable
     result.log.append(f"Running: {' '.join(cmd)}")
     _, stderr, rc = _run(cmd, timeout=900)
@@ -481,17 +591,20 @@ def remediate_dpkg_configure() -> str:
 
 def remediate_apt_fix_broken(config: BeornConfig) -> str:
     """apt-get -f, only when its simulation is a clean additive repair."""
+    from beorn.policy import fresh_system_holds
+
+    system_holds = fresh_system_holds()
     stdout, stderr, rc = _run(
         ["sudo", "apt-get", "install", "--simulate", "-y", "--no-remove", "-f"], timeout=120,
     )
     if rc != 0:
         raise RuntimeError(f"apt-fix-broken refused: simulation failed (rc={rc}): {stderr.strip()[:200]}")
-    problems = assess_simulation(stdout, config)
+    problems = assess_simulation(stdout, config, system_holds)
     if problems:
         raise RuntimeError("apt-fix-broken refused: " + "; ".join(problems)[:260])
     _, stderr, rc = _run(
         ["sudo", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-remove",
-         "-o", "Dpkg::Options::=--force-confold", "-f"],
+         *_NO_DOWNGRADES, "-o", "Dpkg::Options::=--force-confold", "-f"],
         timeout=900,
     )
     if rc != 0:

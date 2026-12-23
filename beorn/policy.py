@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import time
@@ -172,9 +173,114 @@ def tier_for(name: str) -> str:
     return "routine"
 
 
-def is_held_name(name: str, config: BeornConfig) -> bool:
-    """is_held for a bare package name (config pattern or apt-mark showhold)."""
-    return is_held(PendingUpdate(package=name, current_version="", new_version="", source="apt"), config)
+PATCH_ENV = {"LC_ALL": "C", "LANG": "C"}
+
+
+def fresh_system_holds() -> set[str]:
+    """Uncached `apt-mark showhold` for Phase 2 mutations; any failure fails closed.
+
+    The cached _system_held_packages() treats a failure as "no holds", which
+    is fine for reporting but not before changing packages.
+    """
+    try:
+        out = subprocess.run(
+            ["apt-mark", "showhold"], capture_output=True, text=True, timeout=15,
+            env={**os.environ, **PATCH_ENV},
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise PatchCommandError(f"apt-mark showhold unavailable: {type(e).__name__}") from e
+    if out.returncode != 0:
+        raise PatchCommandError(f"apt-mark showhold failed (rc={out.returncode})")
+    return {line.strip() for line in out.stdout.splitlines() if line.strip()}
+
+
+def _bare(name: str) -> str:
+    """'libfoo:i386' -> 'libfoo'."""
+    return name.split(":", 1)[0]
+
+
+def is_held_name(name: str, config: BeornConfig, system_holds: Optional[set[str]] = None) -> bool:
+    """Hold check for a bare or architecture-qualified name.
+
+    Deliberately conservative: a hold on any architecture of a package
+    blocks every architecture of it. Both the qualified and bare forms are
+    compared against config patterns and system holds. Pass a fresh
+    system_holds set for mutations; None falls back to the cached lookup.
+    """
+    holds = _system_held_packages() if system_holds is None else system_holds
+    names = {name, _bare(name)}
+    for pattern in config.policy.hold_packages:
+        if any(fnmatch.fnmatchcase(n, p) for n in names for p in (pattern, _bare(pattern))):
+            return True
+    return bool(names & (holds | {_bare(h) for h in holds}))
+
+
+def require_protocol2_claim(cmd: dict, config: BeornConfig) -> None:
+    """Phase 2 mutations run only from a live protocol-2 claim for this host."""
+    for key in ("id", "claimToken"):
+        value = cmd.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise PatchCommandError(f"{cmd.get('command')} refused: missing protocol-2 {key}")
+    if cmd.get("state") != "claimed":
+        raise PatchCommandError(f"{cmd.get('command')} refused: command state is not claimed")
+    if cmd.get("hostname") != config.hostname:
+        raise PatchCommandError(f"{cmd.get('command')} refused: command hostname does not match this host")
+
+
+_VERSION = re.compile(r"^(?:(\d+):)?([A-Za-z0-9.+~:-]+?)(?:-([A-Za-z0-9.+~]+))?$")
+
+
+def _order(c: str) -> int:
+    if c == "~":
+        return -1
+    if c.isascii() and c.isalpha():
+        return ord(c)
+    return ord(c) + 256
+
+
+def _verrevcmp(a: str, b: str) -> int:
+    """dpkg's verrevcmp for one upstream or revision component."""
+    i = j = 0
+    digits = "0123456789"
+    while i < len(a) or j < len(b):
+        while (i < len(a) and a[i] not in digits) or (j < len(b) and b[j] not in digits):
+            ac = _order(a[i]) if i < len(a) and a[i] not in digits else 0
+            bc = _order(b[j]) if j < len(b) and b[j] not in digits else 0
+            if ac != bc:
+                return ac - bc
+            i += 1
+            j += 1
+        while i < len(a) and a[i] == "0":
+            i += 1
+        while j < len(b) and b[j] == "0":
+            j += 1
+        first_diff = 0
+        while i < len(a) and a[i] in digits and j < len(b) and b[j] in digits:
+            if not first_diff:
+                first_diff = ord(a[i]) - ord(b[j])
+            i += 1
+            j += 1
+        if i < len(a) and a[i] in digits:
+            return 1
+        if j < len(b) and b[j] in digits:
+            return -1
+        if first_diff:
+            return first_diff
+    return 0
+
+
+def compare_debian_versions(a: str, b: str) -> int:
+    """Negative, zero or positive like dpkg --compare-versions. Raises ValueError if malformed."""
+    parsed = []
+    for version in (a, b):
+        match = _VERSION.fullmatch(version or "")
+        if not match or not match.group(2)[0].isdigit():
+            raise ValueError(f"unparseable Debian version: {version[:60]!r}")
+        parsed.append((int(match.group(1) or 0), match.group(2), match.group(3) or ""))
+    (ea, ua, ra), (eb, ub, rb) = parsed
+    if ea != eb:
+        return ea - eb
+    return _verrevcmp(ua, ub) or _verrevcmp(ra, rb)
 
 
 def validate_install_payload(cmd: dict) -> tuple[list[str], bool]:
@@ -227,8 +333,10 @@ def patch_window(config: BeornConfig) -> tuple[int, int]:
     else policy.patch_window_start_hour/end_hour, else 02:00-06:00. A configured
     but unreadable or invalid source raises, so window-only work fails closed.
     """
-    path = getattr(config.policy, "reboot_policy_path", "") or ""
-    if path:
+    path = getattr(config.policy, "reboot_policy_path", "")
+    if path is not None and path != "":
+        if not isinstance(path, str) or not path.strip():
+            raise PatchCommandError("patch window source invalid: reboot_policy_path must be a path string")
         try:
             window = json.loads(Path(path).read_text())["window"]
             start, end = window["startHour"], window["endHour"]
