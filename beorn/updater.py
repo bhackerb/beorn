@@ -109,27 +109,129 @@ def apply_apt_updates(packages: list[PendingUpdate]) -> UpdateResult:
         result.failed = [u.package for u in apt_packages]
         return result
 
-    # Install specific packages
+    # Pre-flight simulate. apt's solver may reject the upgrade because a
+    # target package shares a tight `=` version dependency with a held
+    # package (e.g. libnode115 can't go to u2 while nodejs is held at u1
+    # since nodejs Depends libnode115 (= u1)). Detect this BEFORE running
+    # the real install so we can surface a clean "blocked by held
+    # dependency" message instead of an opaque "rc=100 FAILED".
     pkg_names = [u.package for u in apt_packages]
+    sim_cmd = ["sudo", "apt", "install", "--simulate", "-y", "--only-upgrade"] + pkg_names
+    sim_stdout, sim_stderr, sim_rc = _run(sim_cmd, timeout=120)
+    applicable = pkg_names
+    if sim_rc != 0:
+        # Batch simulate failed. Partition: simulate each package alone to
+        # find which ones actually pass. The single-package simulate is
+        # cheap (~1-2s each) and we only do it on the failure path.
+        # Without this, a single held-by-dependency package (e.g. libnode115
+        # blocked by held nodejs) would skip every co-batched security
+        # update including unrelated ones like linux-headers-amd64.
+        applicable = []
+        skipped: list[str] = []
+        blocker_set: set[str] = set()
+        for pkg in pkg_names:
+            sub_rc = _run(
+                ["sudo", "apt", "install", "--simulate", "-y", "--only-upgrade", pkg],
+                timeout=60,
+            )[2]
+            if sub_rc == 0:
+                applicable.append(pkg)
+            else:
+                skipped.append(pkg)
+        if skipped:
+            blockers = _detect_held_blockers(sim_stdout, sim_stderr)
+            blocker_set.update(blockers)
+            blocker_list = ", ".join(sorted(blocker_set)) or "(unknown — see apt output)"
+            result.log.append(
+                f"Pre-flight: skipping {len(skipped)} package(s) "
+                f"({', '.join(skipped)}) — blocked by held dependency [{blocker_list}]. "
+                f"Resolution: unhold the blocker(s) so the security update can flow, "
+                f"OR add the target package(s) to config.policy.hold_packages."
+            )
+            result.skipped = skipped
+        if not applicable:
+            result.success = False
+            return result
+
+    # Install applicable packages
     cmd = [
         "sudo", "apt", "install", "-y",
         "--only-upgrade",
         "-o", "Dpkg::Options::=--force-confold",
-    ] + pkg_names
+    ] + applicable
 
     result.log.append(f"Running: {' '.join(cmd)}")
     stdout, stderr, rc = _run(cmd, timeout=600)
 
     if rc == 0:
         result.success = True
-        result.applied = pkg_names
-        result.log.append("Updates applied successfully")
+        result.applied = applicable
+        result.log.append(f"Updates applied successfully: {', '.join(applicable)}")
     else:
         result.success = False
-        result.failed = pkg_names
+        result.failed = applicable
         result.log.append(f"apt install failed (rc={rc}): {stderr.strip()}")
 
     return result
+
+
+def _detect_held_blockers(stdout: str, stderr: str) -> set[str]:
+    """Parse apt simulate output for held-package conflicts.
+
+    Returns the names of held packages whose version constraints are
+    blocking the requested upgrade. Empty when no hold conflict is
+    detected. Tries multiple patterns since apt's output varies by
+    solver version:
+
+    1. "Changing held packages: foo bar" (legacy solver, apt would unhold).
+    2. "Held packages were changed and -y was used without ..." (apt CLI
+       direct rejection — package list not always inline so we cross-
+       reference apt-mark showhold).
+    3. Solver-3 output: "Depends X (= old-version)" lines — X is the
+       package being pinned to old; cross-reference with apt-mark
+       showhold to find the *held parent* that's enforcing the pin.
+    4. "may be caused by held packages" + "Unsatisfied dependencies"
+       (vague hint — fall back to apt-mark showhold and intersect with
+       packages mentioned in the error).
+    """
+    blockers: set[str] = set()
+    combined = f"{stdout}\n{stderr}"
+    lower = combined.lower()
+
+    # Pattern 1
+    for line in combined.splitlines():
+        line = line.strip()
+        if line.lower().startswith("changing held packages:"):
+            for name in line.split(":", 1)[1].split():
+                blockers.add(name.strip(",;"))
+    if blockers:
+        return blockers
+
+    # Patterns 2-4: load the system hold list, then look for any held
+    # package mentioned anywhere in the error output. apt's solver-3
+    # error blocks reference the held parent by name (e.g. "nodejs:amd64
+    # =... Depends libnode115 (= ...)") and the held parent is in
+    # apt-mark showhold.
+    if (
+        "held packages" in lower
+        or "unsatisfied dependencies" in lower
+        or "held packages were changed" in lower
+    ):
+        try:
+            held_out = subprocess.run(
+                ["apt-mark", "showhold"], capture_output=True, text=True, timeout=10
+            )
+            held_names = {h.strip() for h in held_out.stdout.split() if h.strip()}
+            for h in held_names:
+                # Match on word boundary so libnode115 doesn't match libnode115-foo.
+                if h in combined and (
+                    f"{h}:" in combined or f" {h} " in combined or f"{h}=" in combined
+                ):
+                    blockers.add(h)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            pass
+
+    return blockers
 
 
 def apply_updates(packages: list[PendingUpdate], config: BeornConfig) -> UpdateResult:

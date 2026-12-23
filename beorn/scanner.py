@@ -5,6 +5,9 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import os
+import tempfile
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -34,6 +37,10 @@ class ScanResult:
     reboot_required: bool = False
     restart_services: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    scanned_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    native_manager: str = "unsupported"
+    native_inventory: str = "unsupported"
+    security_classification: str = "unknown"
 
     @property
     def security_count(self) -> int:
@@ -106,8 +113,8 @@ def scan_apt() -> tuple[list[PendingUpdate], list[str]]:
 
     # Refresh package lists
     stdout, stderr, rc = _run(["sudo", "apt", "update", "-qq"], timeout=120)
-    if rc != 0 and "Could not get lock" in stderr:
-        errors.append("apt: package manager locked (another process running?)")
+    if rc != 0:
+        errors.append(f"apt refresh failed: {stderr.strip()[:250] or rc}")
         return updates, errors
 
     # List upgradable
@@ -136,6 +143,39 @@ def scan_apt() -> tuple[list[PendingUpdate], list[str]]:
                 repository=repo,
             ))
 
+    return updates, errors
+
+
+def scan_arch() -> tuple[list[PendingUpdate], list[str]]:
+    """Native repository inventory only, using an isolated checkupdates database.
+
+    checkupdates is intentionally not pacman -Sy: it must never modify the real
+    system sync database. AUR/custom package advisory coverage remains separate.
+    No update here is classified SECURITY without advisory matching evidence.
+    """
+    if not shutil.which("checkupdates"):
+        return [], ["Arch native inventory unavailable: install pacman-contrib/checkupdates"]
+    with tempfile.TemporaryDirectory(prefix="beorn-checkupdates-") as database:
+        env = {**os.environ, "CHECKUPDATES_DB": database, "LC_ALL": "C"}
+        try:
+            result = subprocess.run(["checkupdates"], capture_output=True, text=True, timeout=120, env=env)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return [], [f"checkupdates unavailable: {type(error).__name__}"]
+    if result.returncode == 2 and not result.stdout.strip():
+        return [], []
+    if result.returncode != 0:
+        return [], [f"checkupdates failed ({result.returncode}): {result.stderr.strip()[:250]}"]
+    updates = []
+    errors = []
+    for line in result.stdout.splitlines():
+        match = re.fullmatch(r"(\S+)\s+(\S+)\s+->\s+(\S+)", line.strip())
+        if not match:
+            if line.strip():
+                errors.append("checkupdates returned an unrecognized inventory row")
+            continue
+        package, current, candidate = match.groups()
+        updates.append(PendingUpdate(package=package, current_version=current, new_version=candidate,
+                                     source="pacman", update_type=UpdateType.UNKNOWN))
     return updates, errors
 
 
@@ -225,7 +265,25 @@ def full_scan() -> ScanResult:
     """Run a complete update scan across all package managers."""
     result = ScanResult()
 
-    for scanner in [scan_apt, scan_snap, scan_flatpak]:
+    if Path("/etc/arch-release").exists():
+        result.native_manager = "pacman"
+        native = scan_arch
+        # Available versions are known; security/advisory coverage is still partial.
+        result.security_classification = "partial"
+    elif shutil.which("apt"):
+        result.native_manager = "apt"
+        native = scan_apt
+        result.security_classification = "repository-labels"
+    else:
+        native = None
+        result.errors.append("Native package inventory unsupported on this OS")
+    if native:
+        updates, errors = native()
+        result.updates.extend(updates)
+        result.errors.extend(errors)
+        result.native_inventory = "failed" if errors else "complete"
+
+    for scanner in [scan_snap, scan_flatpak]:
         updates, errors = scanner()
         result.updates.extend(updates)
         result.errors.extend(errors)

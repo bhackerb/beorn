@@ -43,6 +43,11 @@ class PolicyConfig:
         ]
     )
     maintenance_hour: int = 3
+    # Auto-reboot during maintenance_hour when /var/run/reboot-required exists.
+    # Schedules `shutdown -r +5` so the daemon's report fires first. Set to
+    # False to disable; reports still include pending_reboot_hours so the
+    # operator gets a Discord ping at the 72h stale threshold either way.
+    auto_reboot: bool = True
 
 
 @dataclass

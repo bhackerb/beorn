@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import tempfile
+import json
+import os
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -12,10 +17,153 @@ from pathlib import Path
 from beorn import __version__
 from beorn.config import (
     CONFIG_PATH,
+    STATE_DIR,
     BeornConfig,
     ensure_dirs,
     load_config,
 )
+
+
+REBOOT_REQUIRED_FILE = "/var/run/reboot-required"
+REBOOT_STATE_FILE = STATE_DIR / "reboot_state.json"
+LAST_APPLY_FILE = STATE_DIR / "last_apply.json"
+MAINTENANCE_STATE_FILE = STATE_DIR / "maintenance_state.json"
+STALE_REBOOT_HOURS = 72
+
+
+def _persist_apply_result(command: str, result: object, applicable: list) -> None:
+    """Snapshot an apply outcome to STATE_DIR/last_apply.json so reporter.py
+    can fold it into the next report. Mithrandir-side reads this to render
+    "tried 3, applied 1, 2 blocked" on the Security tab.
+    """
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        # `result` is an UpdateResult dataclass; pull what we need without
+        # taking a hard import dependency on the type.
+        applied = list(getattr(result, "applied", []) or [])
+        skipped = list(getattr(result, "skipped", []) or [])
+        failed = list(getattr(result, "failed", []) or [])
+        log = list(getattr(result, "log", []) or [])
+        success = bool(getattr(result, "success", False))
+        # Detect blockers from log lines (the updater pre-flight emits
+        # "blocked by held dependency [pkg1, pkg2]").
+        blockers: list[str] = []
+        for line in log:
+            if "blocked by held dependency [" in line:
+                start = line.find("[") + 1
+                end = line.find("]", start)
+                if start > 0 and end > start:
+                    blockers = [b.strip() for b in line[start:end].split(",") if b.strip()]
+        snapshot = {
+            "command": command,
+            "attemptedAt": datetime.utcnow().isoformat() + "Z",
+            "targets": [u.package for u in applicable],
+            "applied": applied,
+            "skipped": skipped,
+            "failed": failed,
+            "blockers": blockers,
+            "success": success,
+            "summary": result.summary() if hasattr(result, "summary") else "",
+            # Trim log for transport — operator reads the journal for full detail.
+            "log": [str(line)[:300] for line in log][-10:],
+        }
+        REBOOT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LAST_APPLY_FILE.write_text(json.dumps(snapshot, indent=2))
+    except OSError as e:
+        print(f"[{_ts()}] Failed to persist apply result: {e}")
+
+
+def _check_pending_reboot(config: BeornConfig) -> None:
+    """Scheduler for /var/run/reboot-required.
+
+    Runs every daemon cycle. Three behaviors:
+
+    1. Persist current state (age + path) to STATE_DIR/reboot_state.json
+       so reporter.py can include it in the next report (Mithrandir uses
+       this to surface a "reboot in N hours" countdown + the 72h stale
+       Discord ping).
+    2. If `auto_reboot` is enabled AND we're in the configured maintenance
+       hour AND we haven't already scheduled today: invoke `shutdown -r +5`.
+       The 5-minute lead lets the daemon flush its report first and gives
+       any in-flight package work a chance to settle.
+    3. If pending > 72h: don't auto-reboot (something's clearly wrong with
+       the schedule); just record `stale: true` so Mithrandir alerts.
+    """
+    if not os.path.exists(REBOOT_REQUIRED_FILE):
+        # Clear stale state when reboot is no longer needed.
+        try:
+            if REBOOT_STATE_FILE.exists():
+                REBOOT_STATE_FILE.unlink()
+        except OSError:
+            pass
+        return
+
+    try:
+        mtime = os.path.getmtime(REBOOT_REQUIRED_FILE)
+    except OSError:
+        return
+    age_hours = (time.time() - mtime) / 3600.0
+    pending_since = datetime.fromtimestamp(mtime).isoformat() + "Z"
+
+    state = {}
+    try:
+        if REBOOT_STATE_FILE.exists():
+            state = json.loads(REBOOT_STATE_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        state = {}
+
+    state["pendingSince"] = pending_since
+    state["pendingHours"] = round(age_hours, 1)
+    state["stale"] = age_hours >= STALE_REBOOT_HOURS
+
+    # Read the trigger packages, if available
+    try:
+        pkgs_path = "/var/run/reboot-required.pkgs"
+        if os.path.exists(pkgs_path):
+            state["triggerPackages"] = [p.strip() for p in open(pkgs_path).readlines() if p.strip()][:8]
+    except OSError:
+        pass
+
+    # Decide whether to schedule now.
+    now = datetime.now()
+    today_iso = now.strftime("%Y-%m-%d")
+    last_scheduled_day = state.get("lastScheduledDay")
+    in_window = now.hour == config.policy.maintenance_hour
+    can_schedule = (
+        getattr(config.policy, "auto_reboot", config.role == "server")
+        and in_window
+        and not state["stale"]                      # past 72h: hand off to operator
+        and last_scheduled_day != today_iso         # already scheduled this day
+    )
+
+    if can_schedule:
+        try:
+            cmd = ["sudo", "shutdown", "-r", "+5", f"Beorn auto-reboot (pending {age_hours:.0f}h)"]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            scheduled_at = now.isoformat()
+            if res.returncode == 0:
+                state["lastScheduledDay"] = today_iso
+                state["lastScheduledAt"] = scheduled_at
+                state["lastScheduledFor"] = (now.replace(microsecond=0)).isoformat()
+                state["lastScheduleError"] = None
+                print(f"[{_ts()}] Reboot scheduled — `shutdown -r +5` issued ({age_hours:.0f}h pending).")
+            else:
+                state["lastScheduleError"] = (res.stderr or res.stdout or "").strip()[:200]
+                print(f"[{_ts()}] Reboot schedule failed: {state['lastScheduleError']}")
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+            state["lastScheduleError"] = str(e)[:200]
+            print(f"[{_ts()}] Reboot schedule errored: {e}")
+    elif state["stale"] and not state.get("staleReportedDay"):
+        # Mark that we've crossed the threshold so reporter can dispatch a
+        # one-time ping. Mithrandir clears its dedup separately.
+        state["staleReportedDay"] = today_iso
+        print(f"[{_ts()}] Pending reboot is stale ({age_hours:.1f}h). Stale flag set; Mithrandir will alert.")
+
+    try:
+        REBOOT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        REBOOT_STATE_FILE.write_text(json.dumps(state, indent=2))
+    except OSError as e:
+        print(f"[{_ts()}] Failed to persist reboot state: {e}")
 
 
 def cmd_scan(args: argparse.Namespace, config: BeornConfig) -> int:
@@ -145,7 +293,7 @@ def cmd_report(args: argparse.Namespace, config: BeornConfig) -> int:
     return 0
 
 
-def _execute_command(cmd: dict, config: BeornConfig) -> None:
+def _execute_command(cmd: dict, config: BeornConfig) -> str:
     """Execute a command received from Mithrandir."""
     from beorn.scanner import full_scan
     from beorn.security import full_security_scan
@@ -156,10 +304,15 @@ def _execute_command(cmd: dict, config: BeornConfig) -> None:
 
     command = cmd.get("command", "")
     print(f"[{_ts()}] Command received: {command}")
+    outcome = "Command completed"
 
     if command == "scan":
         scan_result = full_scan()
+        if scan_result.errors:
+            send_report(config, scan_result)
+            raise RuntimeError("scan incomplete: " + "; ".join(scan_result.errors))
         sec_result = full_security_scan(config)
+        outcome = scan_result.summary()
         print(f"[{_ts()}] Scan complete — {scan_result.summary()}, {sec_result.summary()}")
         messages = send_report(config, scan_result, sec_result)
         for msg in messages:
@@ -167,16 +320,40 @@ def _execute_command(cmd: dict, config: BeornConfig) -> None:
 
     elif command == "apply-security":
         scan_result = full_scan()
+        if scan_result.errors:
+            send_report(config, scan_result)
+            raise RuntimeError("scan incomplete: " + "; ".join(scan_result.errors))
+        if getattr(scan_result, "native_manager", "apt") != "apt":
+            send_report(config, scan_result)
+            raise RuntimeError("apply-security unsupported for native package manager " + str(getattr(scan_result, "native_manager", "unknown")) + "; inventory reported, use the host update authority")
         classified = classify_scan(scan_result, config)
         applicable = classified["auto_apply"]
         if applicable:
-            print(f"[{_ts()}] Applying {len(applicable)} security updates...")
+            pkgs = ", ".join(p.package for p in applicable)
+            print(f"[{_ts()}] Applying {len(applicable)} security updates: {pkgs}")
             result = apply_updates(applicable, config)
+            outcome = result.summary()
             print(f"[{_ts()}] Apply result: {result.summary()}")
+            # Print every log line so failures are diagnosable in journalctl.
+            # Without this the agent silently emitted "N FAILED" with no error
+            # context (2026-05-05 audit: 2 attempts both failed without a
+            # single visible reason — apt stderr was being dropped).
+            for line in result.log:
+                print(f"[{_ts()}]   {line}")
+            # Persist for the next report so Mithrandir's UI can show
+            # "tried 3, applied 1, 2 blocked by held [nodejs]".
+            _persist_apply_result(command, result, applicable)
+            if not result.success:
+                raise RuntimeError(result.summary())
             sec_result = full_security_scan(config)
             send_report(config, full_scan(), sec_result)
         else:
+            outcome = "No applicable security updates (policy or holds may exclude candidates)"
             print(f"[{_ts()}] No applicable security updates.")
+            _persist_apply_result(command, type("R", (), {
+                "applied": [], "skipped": [], "failed": [], "log": ["No applicable security updates"],
+                "success": True, "summary": lambda self="": "no targets"
+            })(), [])
 
     elif command == "enable-auto-security":
         update_config_policy(auto_security=True)
@@ -201,15 +378,189 @@ def _execute_command(cmd: dict, config: BeornConfig) -> None:
             print(f"[{_ts()}] Unheld package: {pkg}")
 
     else:
-        print(f"[{_ts()}] Unknown command: {command}")
+        raise ValueError(f"Unknown command: {command}")
+    return outcome
+
+
+def _handle_command_cycle(cmd, config):
+    """Serialize executions across daemon processes, including after operator reconciliation.
+
+    An overdue receipt is uncertainty, not cancellation. Even if another daemon
+    claims a newly queued command, it must never overlap the still-running work.
+    """
+    import fcntl
+    import os
+    lock_path = MAINTENANCE_STATE_FILE.parent / "command-execution.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"[{_ts()}] Command execution already active; held without replay")
+            return
+        _handle_command_cycle_unlocked(cmd, config)
+    finally:
+        os.close(fd)
+
+
+def _handle_command_cycle_unlocked(cmd, config):
+    """Retry private receipts before new work; never repeat execution to repair an ack."""
+    from beorn.reporter import acknowledge_command
+    outbox = MAINTENANCE_STATE_FILE.parent / "command-receipts"
+    legacy_path = MAINTENANCE_STATE_FILE.parent / "command-receipt.json"
+    paths = sorted(outbox.glob("*.json")) if outbox.exists() else []
+    if legacy_path.exists():
+        paths.insert(0, legacy_path)
+    pending_ids = set()
+    for path in paths:
+        try:
+            # Also repair permissions on receipts written by earlier versions.
+            path.chmod(0o600)
+            receipt = json.loads(path.read_text())
+            previous = receipt["command"]
+            if not previous.get("id") or not previous.get("claimToken"):
+                path.unlink()  # Legacy delivery has no acknowledgement protocol.
+                continue
+            pending_ids.add(previous["id"])
+            if acknowledge_command(config, previous, receipt["success"], receipt["summary"]):
+                path.unlink()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"[{_ts()}] Command receipt retry failed: {type(e).__name__}")
+    if not cmd or cmd.get("id") in pending_ids:
+        return
+    success, summary = False, "Command failed"
+    try:
+        summary = _execute_command(cmd, config)
+        success = True
+    except Exception as e:
+        summary = str(e)[:300]
+        print(f"[{_ts()}] Command execution failed: {summary}")
+    if not cmd.get("id") or not cmd.get("claimToken"):
+        print(f"[{_ts()}] Legacy command delivered without completion acknowledgement support")
+        return
+    receipt = {"command": cmd, "success": success, "summary": summary}
+    path = outbox / (hashlib.sha256(str(cmd["id"]).encode()).hexdigest() + ".json")
+    temporary = None
+    persisted = False
+    try:
+        outbox.mkdir(parents=True, mode=0o700, exist_ok=True)
+        outbox.chmod(0o700)
+        fd, name = tempfile.mkstemp(prefix=".receipt-", dir=outbox)
+        temporary = Path(name)  # mkstemp creates exclusively with mode 0600.
+        with os.fdopen(fd, "w") as handle:
+            json.dump(receipt, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+        persisted = True
+    except OSError as e:
+        print(f"[{_ts()}] Command completed but receipt persistence failed: {type(e).__name__}; reconcile on server if acknowledgement fails")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    if acknowledge_command(config, cmd, success, summary) and persisted:
+        path.unlink()
+
+
+def _check_security_maintenance(config: BeornConfig):
+    """Check every cycle; claim today's attempt durably before scanning or applying.
+
+    The maintenance hour uses the same local clock as Beorn's existing policy.
+    An unreadable guard fails closed, and failed attempts wait until the next day.
+    """
+    from beorn.scanner import full_scan
+    from beorn.security import full_security_scan
+    from beorn.policy import get_auto_applicable, should_auto_apply_now
+    from beorn.updater import apply_updates
+    from beorn.reporter import send_report
+    from types import SimpleNamespace
+
+    if not should_auto_apply_now(config):
+        return None
+    today = datetime.now().strftime("%Y-%m-%d")
+    state = {}
+    try:
+        if MAINTENANCE_STATE_FILE.exists():
+            state = json.loads(MAINTENANCE_STATE_FILE.read_text())
+            if not isinstance(state, dict):
+                raise ValueError("maintenance state is not an object")
+        if state.get("lastAttemptDay") == today:
+            return None
+        state = {"lastAttemptDay": today, "status": "started"}
+        MAINTENANCE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = MAINTENANCE_STATE_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state, indent=2))
+        temporary.replace(MAINTENANCE_STATE_FILE)
+    except (OSError, ValueError) as e:
+        print(f"[{_ts()}] Security maintenance blocked: cannot persist attempt guard: {e}")
+        return None
+
+    scan_result = None
+    applicable = []
+    applied_result = None
+    try:
+        print(f"[{_ts()}] Running maintenance update scan...")
+        scan_result = full_scan()
+        if scan_result.errors:
+            raise RuntimeError("maintenance scan incomplete: " + "; ".join(scan_result.errors))
+        applicable = get_auto_applicable(scan_result, config)
+        if applicable:
+            print(f"[{_ts()}] Auto-applying {len(applicable)} security updates...")
+            applied_result = apply_updates(applicable, config)
+            print(f"[{_ts()}] Apply result: {applied_result.summary()}")
+            for line in applied_result.log:
+                print(f"[{_ts()}]   {line}")
+            _persist_apply_result("auto-security", applied_result, applicable)
+            state["status"] = "completed" if applied_result.success else "failed"
+            if not applied_result.success:
+                state["error"] = (applied_result.summary() + ": " +
+                                  "; ".join(str(line) for line in applied_result.log))[:300]
+            # Report current pending packages, never the pre-apply inventory.
+            scan_result = None
+            scan_result = full_scan()
+        else:
+            state["status"] = "no-targets"
+            print(f"[{_ts()}] No applicable security updates in maintenance window.")
+    except Exception as e:
+        state["status"] = "failed"
+        state["error"] = str(e)[:300]
+        print(f"[{_ts()}] Security maintenance failed: {e}")
+        if applied_result is None:
+            _persist_apply_result("auto-security", SimpleNamespace(
+                applied=[], skipped=[], failed=[u.package for u in applicable],
+                log=[str(e)], success=False, summary=lambda: "maintenance failed",
+            ), applicable)
+    finally:
+        try:
+            temporary.write_text(json.dumps(state, indent=2))
+            temporary.replace(MAINTENANCE_STATE_FILE)
+        except OSError as e:
+            print(f"[{_ts()}] Failed to persist maintenance outcome: {e}")
+
+    # Publish the outcome before reporter reads maintenance_state.json. Failures
+    # also get one immediate reporting attempt, without retrying package work.
+    if applicable or state["status"] == "failed":
+        try:
+            if scan_result is None:
+                scan_result = full_scan()
+            for message in send_report(config, scan_result, full_security_scan(config)):
+                print(f"[{_ts()}]   {message}")
+        except Exception as e:
+            state["reportingError"] = str(e)[:250]
+            print(f"[{_ts()}] Maintenance report failed: {e}")
+            try:
+                temporary.write_text(json.dumps(state, indent=2))
+                temporary.replace(MAINTENANCE_STATE_FILE)
+            except OSError as persistence_error:
+                print(f"[{_ts()}] Failed to persist maintenance reporting error: {persistence_error}")
+    return scan_result
 
 
 def cmd_daemon(args: argparse.Namespace, config: BeornConfig) -> int:
     """Run as background daemon — scan on schedule, auto-apply security."""
     from beorn.scanner import full_scan
     from beorn.security import full_security_scan
-    from beorn.policy import get_auto_applicable, should_auto_apply_now
-    from beorn.updater import apply_updates
     from beorn.reporter import send_report, poll_command
     from beorn.engine import Carrock
 
@@ -225,6 +576,7 @@ def cmd_daemon(args: argparse.Namespace, config: BeornConfig) -> int:
     last_update_scan = 0.0
     last_security_scan = 0.0
     last_report = 0.0
+    last_fettle_snapshot = None
 
     update_interval = config.schedule.update_scan_hours * 3600
     security_interval = config.schedule.security_scan_hours * 3600
@@ -238,17 +590,19 @@ def cmd_daemon(args: argparse.Namespace, config: BeornConfig) -> int:
 
             # Command poll — check for instructions from Mithrandir
             cmd = poll_command(config)
-            if cmd:
-                try:
-                    _execute_command(cmd, config)
-                except Exception as e:
-                    print(f"[{_ts()}] Command execution failed: {e}")
+            _handle_command_cycle(cmd, config)
 
             # Pulse Check (The Hive)
             pulse_results = carrock.run_pulse()
             for name, res in pulse_results.items():
                 if res.data.get("changes"):
                     print(f"[{_ts()}]   ALERT [{name.upper()}]: {res.summary}")
+
+            # Maintenance runs independently of the six-hour scan cadence.
+            maintenance_scan = _check_security_maintenance(config)
+            if maintenance_scan is not None:
+                scan_result = maintenance_scan
+                last_update_scan = now
 
             # Update scan
             if now - last_update_scan >= update_interval:
@@ -257,13 +611,14 @@ def cmd_daemon(args: argparse.Namespace, config: BeornConfig) -> int:
                 print(f"[{_ts()}] Updates: {scan_result.summary()}")
                 last_update_scan = now
 
-                # Auto-apply security updates if in maintenance window
-                if should_auto_apply_now(config):
-                    applicable = get_auto_applicable(scan_result, config)
-                    if applicable:
-                        print(f"[{_ts()}] Auto-applying {len(applicable)} security updates...")
-                        result = apply_updates(applicable, config)
-                        print(f"[{_ts()}] Apply result: {result.summary()}")
+            # Pending-reboot scheduler — runs every cycle, refreshes state
+            # for the report and schedules `shutdown -r +5` once per day in
+            # the maintenance hour. >72h pending flips a stale flag for
+            # Mithrandir-side Discord nudge.
+            try:
+                _check_pending_reboot(config)
+            except Exception as e:
+                print(f"[{_ts()}] Reboot check errored: {e}")
 
             # Security scan
             if now - last_security_scan >= security_interval:
@@ -272,8 +627,15 @@ def cmd_daemon(args: argparse.Namespace, config: BeornConfig) -> int:
                 print(f"[{_ts()}] Security: {sec_result.summary()}")
                 last_security_scan = now
 
+            # The audit timer writes evidence independently; publish it on the
+            # next cycle instead of waiting for the normal 24-hour report.
+            try:
+                fettle_snapshot = (STATE_DIR / "fettle-pilot.json").stat().st_mtime_ns
+            except OSError:
+                fettle_snapshot = None
+            audit_changed = fettle_snapshot != last_fettle_snapshot
             # Report
-            if now - last_report >= report_interval:
+            if now - last_report >= report_interval or audit_changed:
                 if not scan_result:
                     scan_result = full_scan()
                 if not sec_result:
@@ -283,6 +645,7 @@ def cmd_daemon(args: argparse.Namespace, config: BeornConfig) -> int:
                 for msg in messages:
                     print(f"[{_ts()}]   {msg}")
                 last_report = now
+                last_fettle_snapshot = fettle_snapshot
 
             # Sleep 5 minutes between checks
             time.sleep(300)

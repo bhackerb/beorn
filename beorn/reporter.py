@@ -32,12 +32,22 @@ def _build_report(
         "scannedAt": now,
         "agent": "beorn",
         "version": "0.1.0",
+        "policy": {
+            "autoSecurity": config.policy.auto_security,
+            "autoReboot": getattr(config.policy, "auto_reboot", False),
+            "maintenanceHour": config.policy.maintenance_hour,
+            "holdPackages": config.policy.hold_packages,
+        },
     }
 
     if scan:
         report["updates"] = {
+            "scannedAt": getattr(scan, "scanned_at", None),
+            "nativeManager": getattr(scan, "native_manager", "unknown"),
+            "nativeInventory": getattr(scan, "native_inventory", "unknown"),
+            "securityClassification": getattr(scan, "security_classification", "unknown"),
             "total": scan.total_count,
-            "security": scan.security_count,
+            "security": scan.security_count if getattr(scan, "security_classification", "unknown") == "repository-labels" and getattr(scan, "native_inventory", "unknown") == "complete" else None,
             "reboot_required": scan.reboot_required,
             "restart_services": scan.restart_services,
             "packages": [
@@ -68,6 +78,47 @@ def _build_report(
             ],
             "errors": security.errors,
         }
+
+    # Fold cli.py-managed state files into the payload so Mithrandir's
+    # Security tab can render "tried 3, applied 1, 2 blocked" plus a
+    # countdown / stale-reboot badge without needing a separate API.
+    last_apply_path = STATE_DIR / "last_apply.json"
+    reboot_state_path = STATE_DIR / "reboot_state.json"
+    try:
+        if last_apply_path.exists():
+            report["lastApplyResult"] = json.loads(last_apply_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        pass
+    try:
+        if reboot_state_path.exists():
+            report["pendingReboot"] = json.loads(reboot_state_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    try:
+        maintenance = json.loads((STATE_DIR / "maintenance_state.json").read_text())
+        report["securityMaintenance"] = maintenance
+        if maintenance.get("reportingError"):
+            report.setdefault("security", {}).setdefault("anomalies", []).append(
+                "Automatic security maintenance report delivery failed: " + str(maintenance["reportingError"])[:250]
+            )
+        if maintenance.get("status") == "failed":
+            sec = report.setdefault("security", {})
+            message = "Automatic security maintenance failed: " + str(maintenance.get("error", "inspect Beorn journal"))[:300]
+            sec.setdefault("anomalies", []).append(message)
+            sec.setdefault("findings", []).append({"check": "beorn:maintenance", "severity": "warning", "message": message})
+            sec["warnings"] = sec.get("warnings", 0) + 1
+    except (OSError, ValueError, AttributeError):
+        pass
+
+    # Optional installed pilot bridge reads cached evidence only. The independent
+    # audit timer never posts a partial report or interferes with patching.
+    try:
+        from beorn.fettle_pilot import fold_report
+    except ImportError:
+        pass
+    else:
+        fold_report(report, STATE_DIR)
 
     return report
 
@@ -175,7 +226,7 @@ def poll_command(config: BeornConfig) -> dict | None:
     if not config.mithrandir.api_key or not config.mithrandir.url:
         return None
 
-    url = f"{config.mithrandir.url.rstrip('/')}/api/heimdall/command/{config.hostname}"
+    url = f"{config.mithrandir.url.rstrip('/')}/api/beorn/command/{config.hostname}?protocol=2"
     try:
         resp = requests.get(
             url,
@@ -188,6 +239,21 @@ def poll_command(config: BeornConfig) -> dict | None:
         return None
     except requests.RequestException:
         return None
+
+
+def acknowledge_command(config: BeornConfig, cmd: dict, success: bool, summary: str) -> bool:
+    """Acknowledge a claimed command without logging credentials or response bodies."""
+    if not cmd.get("id") or not cmd.get("claimToken"):
+        return False
+    try:
+        response = requests.post(
+            f"{config.mithrandir.url.rstrip('/')}/api/beorn/command/{config.hostname}/ack",
+            json={"id": cmd["id"], "claimToken": cmd["claimToken"], "success": success, "summary": summary[:500]},
+            headers={"Authorization": f"Bearer {config.mithrandir.api_key}"}, timeout=15,
+        )
+        return response.status_code == 200 and response.json().get("acknowledged") is True
+    except (requests.RequestException, ValueError, AttributeError):
+        return False
 
 
 def save_local_report(
