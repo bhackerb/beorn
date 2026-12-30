@@ -35,6 +35,10 @@ PACMAN_DBPATH = "/var/lib/pacman"
 DISK_MARGIN_MB = 1024
 _MAX_PLAN_PASSES = 8
 _SETTLE_SECONDS = 5.0
+# Arch assumes the `base` group is installed, so compiled packages often use
+# these without declaring them. libstdc++ needs no entry: it depends on libgcc
+# and is built with it, so the two are always in one group.
+BASE_RUNTIMES = ("glibc", "libgcc")
 
 _NAME = r"[A-Za-z0-9@_+][A-Za-z0-9@._+-]*"
 _VERSION = r"[A-Za-z0-9][A-Za-z0-9:._+~^-]*"
@@ -46,6 +50,7 @@ _SIM_LINE = re.compile(rf"beorn\|([^|\s]+)\|({_NAME})\|({_VERSION})\|([^|\s/]+)"
 _DEPENDENCY_FINDING = re.compile(r"error: missing '[^']+' dependency for '[^']+'")
 _NO_FINDINGS = "No database errors have been found!"
 _FIELD_LINE = re.compile(r"([A-Z][A-Za-z ]*?)\s*: ?(.*)")
+_RELEASE = re.compile(r"(?:([0-9]+):)?([0-9]+)\.([0-9]+)(?:[.+-].*)?")
 _DEPENDENCY = re.compile(r"([^<>=\s]+)(?:(<=|>=|=|<|>)(\S+))?")
 _SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?) (B|KiB|MiB|GiB)")
 _UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
@@ -60,6 +65,7 @@ class Package:
     name: str
     version: str
     repository: str = ""
+    architecture: str = ""
     depends: tuple[str, ...] = ()
     provides: tuple[str, ...] = ()
     conflicts: tuple[str, ...] = ()
@@ -156,6 +162,7 @@ def parse_package_info(stdout: str, sync: bool) -> list[Package]:
             raise PacmanError(f"unrecognized package name or version: {name[:40]!r} {version[:40]!r}")
         packages.append(Package(
             name=name, version=version, repository=fields["Repository"].strip() if sync else "",
+            architecture=fields.get("Architecture", "").strip(),
             depends=listed("Depends On"), provides=listed("Provides"), conflicts=listed("Conflicts With"),
             replaces=listed("Replaces"), groups=listed("Groups"),
             download_bytes=_size(fields["Download Size"]) if sync else 0,
@@ -344,6 +351,29 @@ def pacman_hold(package: Package, state: HostState) -> Optional[str]:
     return None
 
 
+def _release(version: str) -> Optional[tuple[int, int, int]]:
+    """(epoch, major, minor), or None. '2.44+r98+gdbfe61f146a2-2' -> (0, 2, 44)."""
+    match = _RELEASE.fullmatch(version)
+    return (int(match.group(1) or 0), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def new_runtime_releases(state: HostState) -> dict[str, str]:
+    """Base runtimes with a new release pending, held or not: name -> 'old -> new'.
+
+    A program built against the new release can need symbols the old one lacks
+    and then does not start. A version that cannot be read counts as new.
+    """
+    found = {}
+    for name in BASE_RUNTIMES:
+        if name not in state.pending:
+            continue
+        old, new = state.installed[name].version, state.pending[name].version
+        before, after = _release(old), _release(new)
+        if before is None or after is None or after > before:
+            found[name] = f"{old} -> {new}"
+    return found
+
+
 def held_pending(database: str) -> list[str]:
     """Pending packages pacman holds, for the report. Raises PacmanError when unsure."""
     state = read_host_state(database)
@@ -445,6 +475,7 @@ def plan_install(requested: list[str], state: HostState, database: str, config: 
     plan = Plan()
     new: dict[str, Package] = {}
     active = [n for n in requested if n in state.pending]
+    runtimes = new_runtime_releases(state)
 
     def skip(group: frozenset[str], reason: str) -> None:
         nonlocal active
@@ -469,6 +500,15 @@ def plan_install(requested: list[str], state: HostState, database: str, config: 
             broken = library_break(group, state)
             if broken:
                 skip(group, f"foreign package {broken[0]} uses a library that changes in {broken[1]}")
+        # Compiled packages must not get ahead of a base runtime that stays behind.
+        staying = [n for n in runtimes if n not in frozenset().union(*(groups[a] for a in active))]
+        if staying:
+            for group in {groups[n]: None for n in active}:
+                compiled = [n for n in sorted(group) if (new.get(n) or state.pending[n]).architecture != "any"]
+                if compiled:
+                    plan.blockers.extend(n for n in staying if n not in plan.blockers)
+                    skip(group, f"{compiled[0]} is compiled and may need the new release of "
+                                + ", ".join(f"{n} ({runtimes[n]})" for n in staying) + ", which is not in this install")
         if not active:
             return plan
 
