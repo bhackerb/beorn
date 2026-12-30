@@ -172,6 +172,13 @@ requested names are requests, and whole groups are what gets installed
   is also skipped when a package from outside the repositories (AUR, manual)
   depends on a member whose provided shared-library version changes. A library
   that does not list its `.so` version in `Provides` is not caught by that check.
+- **Base runtimes.** Arch packages often use `glibc` and `libgcc` without declaring
+  them, so the graph does not see that link. When a new release (major.minor) of
+  either is pending, held or not, every group with a compiled package
+  (architecture other than `any`) is skipped unless that runtime is in the same
+  install. A version that cannot be read counts as a new release. In practice
+  most routine installs then wait for a full upgrade. A rebuild of the same
+  release does not trigger this. Other undeclared libraries are not covered.
 - **Private database.** `checkupdates` fills a temporary sync database that is
   used for the graph, the simulation and the download. `/var/lib/pacman/sync` is
   never refreshed, because the next `pacman -S something` would then be a

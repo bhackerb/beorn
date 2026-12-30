@@ -8,6 +8,7 @@ HermeticCase blocks subprocess and HTTP, so nothing real is reached.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import unittest
 from collections import namedtuple
@@ -24,9 +25,10 @@ GIB = 1024 ** 3
 
 
 def package(name, version, depends=(), provides=(), conflicts=(), replaces=(), groups=(), repo="extra",
-            size="1.00 MiB"):
+            size="1.00 MiB", arch="x86_64_v3"):
     return {"name": name, "version": version, "depends": list(depends), "provides": list(provides),
-            "conflicts": list(conflicts), "replaces": list(replaces), "groups": list(groups), "repo": repo, "size": size}
+            "conflicts": list(conflicts), "replaces": list(replaces), "groups": list(groups), "repo": repo, "size": size,
+            "arch": arch}
 
 
 def info(p, sync):
@@ -38,6 +40,8 @@ def info(p, sync):
               f"Provides        : {shown(p['provides'])}", f"Depends On      : {shown(p['depends'])}",
               "Optional Deps   : opt-one: first thing", "                  opt-two: second thing",
               f"Conflicts With  : {shown(p['conflicts'])}", f"Replaces        : {shown(p['replaces'])}"]
+    if p["arch"] is not None:
+        lines.append(f"Architecture    : {p['arch']}")
     if sync:
         lines.append(f"Download Size   : {p['size']}")
     return "\n".join(lines + [f"Installed Size  : {p['size']}"]) + "\n\n"
@@ -46,7 +50,7 @@ def info(p, sync):
 def simple_vercmp(a, b):
     def key(v):
         epoch, _, rest = v.rpartition(":")
-        return [int(epoch or 0)] + [int(x) for x in rest.replace("-", ".").split(".")]
+        return [int(epoch or 0)] + [int(x) for x in re.findall(r"[0-9]+", rest)]
     return (key(a) > key(b)) - (key(a) < key(b))
 
 
@@ -453,6 +457,87 @@ class NewDependencyTests(PacmanCase):
     def test_versioned_conflict_that_does_not_apply(self):
         self.host.repos["new-dep"]["conflicts"] = ["base-lib<1.0"]
         self.assertInstalled(self.apply("lone"), ["lone", "new-dep"])
+
+
+class BaseRuntimeTests(PacmanCase):
+    """glibc and libgcc are used by compiled packages that do not declare them."""
+
+    def setUp(self):
+        super().setUp()
+        self.host.add("words", "1.0-1", "1.1-1", arch="any")
+
+    def runtime(self, old, new, name="glibc"):
+        self.host.add(name, old, new)
+
+    def test_new_release_skips_compiled_and_allows_any(self):
+        for name in ("glibc", "libgcc"):
+            for old, new in (("2.44+r98+gdbfe61f-2", "2.45-1"), ("2.44-1", "3.0+r1+gabc-1"), ("2.44-1", "1:2.44-1")):
+                self.host.installed.pop("glibc", None)
+                self.runtime(old, new, name)
+                self.host.calls.clear()
+                self.host.installed["words"]["version"] = "1.0-1"
+                with self.subTest(name=name, old=old, new=new):
+                    result = self.apply("lone", "words")
+                    self.assertInstalled(result, ["words"])
+                    self.assertIn("lone", result.skipped)
+                    self.assertIn(f"lone is compiled and may need the new release of {name} ({old} -> {new})",
+                                  "\n".join(result.log))
+
+    def test_same_release_is_allowed(self):
+        for old, new in (("2.44+r95+ga19add984c22-2", "2.44+r98+gdbfe61f146a2-2"), ("2.44-1", "2.44.1-1"),
+                         ("2.44-1", "2.44-2")):
+            self.runtime(old, new)
+            self.host.calls.clear()
+            self.host.installed["lone"]["version"] = "3.0-1"
+            with self.subTest(old=old, new=new):
+                self.assertInstalled(self.apply("lone"), ["lone"])
+
+    def test_unparseable_version_counts_as_new(self):
+        for old, new in (("r1-1", "2.44-1"), ("2.44-1", "20261230-1"), ("2.44-1", "2.44rc9-1")):
+            self.runtime(old, new)
+            with self.subTest(old=old, new=new):
+                self.assertRefused(self.apply("lone"), "new release of glibc")
+
+    def test_unknown_architecture_counts_as_compiled(self):
+        self.runtime("2.44-1", "2.45-1")
+        for arch in (None, "None", "riscv64"):
+            self.host.repos["words"]["arch"] = arch
+            with self.subTest(arch=arch):
+                self.assertRefused(self.apply("words"), "words is compiled")
+
+    def test_glibc_ignored_by_pacman_still_counts(self):
+        self.runtime("2.44-1", "2.45-1")
+        self.host.ignored = {"glibc"}  # checkupdates leaves it out of the scan
+        self.host.options["IgnorePkg"] = "glibc"
+        self.assertRefused(self.apply("lone"), "new release of glibc")
+
+    def test_glibc_held_by_config_still_counts(self):
+        self.runtime("2.44-1", "2.45-1")
+        self.config.policy.hold_packages = ["glibc"]
+        self.assertRefused(self.apply("lone"), "new release of glibc")
+
+    def test_allowed_when_the_runtime_is_in_the_install(self):
+        self.host.repos["libfoo"]["depends"] = ["base-lib", "glibc>=2.45"]
+        self.runtime("2.44-1", "2.45-1")
+        self.assertInstalled(self.apply("foo-app", "lone"), ["foo-app", "libfoo", "glibc", "lone"])
+
+    def test_one_runtime_in_the_install_does_not_excuse_the_other(self):
+        self.runtime("2.44-1", "2.45-1")
+        self.runtime("16.2-1", "17.1-1", "libgcc")
+        self.assertRefused(self.apply("glibc", "lone"), r"glibc \(group of 1\): glibc is compiled .* libgcc")
+
+    def test_checked_again_when_the_group_with_glibc_drops_out(self):
+        self.host.repos["libfoo"]["depends"] = ["base-lib", "glibc>=2.45"]
+        self.runtime("2.44-1", "2.45-1")
+        self.host.sim = lambda names: ("", "error: no", 1) if "glibc" in names else None
+        self.assertInstalled(self.apply("foo-app", "lone", "words"), ["words"])
+
+    def test_compiled_new_dependency_of_an_any_package(self):
+        self.runtime("2.44-1", "2.45-1")
+        self.host.offer("new-dep", "1.0-1")
+        self.host.repos["words"]["depends"] = ["new-dep"]
+        self.host.pulls["words"] = ["new-dep"]
+        self.assertRefused(self.apply("words"), r"words \(group of 2\): new-dep is compiled")
 
 
 class SimulationTests(PacmanCase):
