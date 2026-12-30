@@ -263,17 +263,23 @@ def check_restart_services() -> list[str]:
     return services
 
 
+def native_manager() -> str:
+    """The host's own package manager: pacman, apt or unsupported."""
+    if Path("/etc/arch-release").exists():
+        return "pacman"
+    return "apt" if shutil.which("apt") else "unsupported"
+
+
 def full_scan() -> ScanResult:
     """Run a complete update scan across all package managers."""
     result = ScanResult()
 
-    if Path("/etc/arch-release").exists():
-        result.native_manager = "pacman"
+    result.native_manager = native_manager()
+    if result.native_manager == "pacman":
         native = scan_arch
         # Available versions are known; security/advisory coverage is still partial.
         result.security_classification = "partial"
-    elif shutil.which("apt"):
-        result.native_manager = "apt"
+    elif result.native_manager == "apt":
         native = scan_apt
         result.security_classification = "repository-labels"
     else:

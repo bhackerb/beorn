@@ -144,6 +144,7 @@ class HermeticCase(unittest.TestCase):
             mock.patch("requests.post", side_effect=_forbidden),
             mock.patch.object(updater, "_run", self.runner),
             mock.patch.object(updater, "check_disk_space", return_value=(True, "9000MB free on /")),
+            mock.patch("beorn.scanner.native_manager", return_value="apt"),
             mock.patch.object(policy, "_system_held_packages", side_effect=lambda: set(self.system_holds)),
             mock.patch.object(policy, "fresh_system_holds", side_effect=self.fresh_holds),
             mock.patch.object(cli, "print", create=True),
