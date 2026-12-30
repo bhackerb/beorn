@@ -320,7 +320,7 @@ def dependency_groups(state: HostState, new: dict[str, Package]) -> dict[str, fr
 
 
 def block_reason(package: Package, state: HostState, config: BeornConfig) -> Optional[str]:
-    """Why policy forbids changing this package, or None."""
+    """Why this package must not be changed, or None."""
     from beorn.policy import is_held_name, tier_for
 
     tier = tier_for(package.name)
@@ -328,6 +328,11 @@ def block_reason(package: Package, state: HostState, config: BeornConfig) -> Opt
         return tier
     if is_held_name(package.name, config, set()):
         return "held"
+    return pacman_hold(package, state)
+
+
+def pacman_hold(package: Package, state: HostState) -> Optional[str]:
+    """How pacman's own configuration holds this package, or None."""
     if any(pacman_match(p, package.name) for p in state.ignore_packages):
         return "held by IgnorePkg"
     installed = state.installed.get(package.name)
@@ -337,6 +342,12 @@ def block_reason(package: Package, state: HostState, config: BeornConfig) -> Opt
     if package.name in state.ignored:
         return "ignored by pacman"
     return None
+
+
+def held_pending(database: str) -> list[str]:
+    """Pending packages pacman holds, for the report. Raises PacmanError when unsure."""
+    state = read_host_state(database)
+    return sorted(name for name, package in state.pending.items() if pacman_hold(package, state))
 
 
 def library_break(group: Iterable[str], state: HostState) -> Optional[tuple[str, str]]:

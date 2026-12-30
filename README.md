@@ -77,6 +77,14 @@ Beorn reports to two endpoints:
 
 2. **Engram** (`brain_ingest` via HTTP MCP) — human-readable summary logged as episodic memory with tags `[beorn, security, <hostname>]`. Requires `mithrandir.engram_secret` in config.
 
+On a pacman host the report's `updates` also carries `heldPackagesStatus` and
+`heldPackages`: the pending packages that `IgnorePkg` or `IgnoreGroup` holds,
+read with the installer's own check from the scan's private database. An empty
+list with `complete` means none are held. `failed` means the holds are unknown,
+and then there is no list. Held packages are not in `updates.packages`, because
+`checkupdates` leaves them out, and Beorn's own `hold_packages` stays in
+`policy.holdPackages`.
+
 Reports are always saved locally to `~/.config/beorn/state/reports/` as fallback.
 
 The daemon polls `GET /api/beorn/command/<hostname>?protocol=2` every 5

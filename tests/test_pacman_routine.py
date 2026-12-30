@@ -8,13 +8,14 @@ HermeticCase blocks subprocess and HTTP, so nothing real is reached.
 from __future__ import annotations
 
 import os
+import subprocess
 import unittest
 from collections import namedtuple
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from beorn import cli, pacman, policy, scanner, updater
+from beorn import cli, pacman, policy, reporter, scanner, updater
 from beorn.scanner import PendingUpdate, ScanResult
 from tests.test_phase2_patch import HermeticCase
 
@@ -852,6 +853,96 @@ class RemediationTests(PacmanCase):
             self.assertIn("apt-get clean", self.execute("clean-package-cache"))
             self.assertIn("apt-get update", self.execute("refresh-package-lists"))
             self.execute("dpkg-configure")
+        self.assertEqual(self.host.calls, [])
+
+
+class HoldReportTests(PacmanCase):
+    def setUp(self):
+        super().setUp()
+        self.refreshes = 0
+        for p in (
+            mock.patch.object(scanner.subprocess, "run", side_effect=self.checkupdates),
+            mock.patch.object(scanner.shutil, "which", return_value="/usr/bin/made-up"),
+            mock.patch.object(scanner, "scan_snap", return_value=([], [])),
+            mock.patch.object(scanner, "scan_flatpak", return_value=([], [])),
+            mock.patch.object(scanner, "check_reboot_required", return_value=False),
+            mock.patch.object(scanner, "check_restart_services", return_value=[]),
+            mock.patch.object(scanner, "print", create=True),
+            mock.patch.object(reporter, "STATE_DIR", Path(self.tmp.name) / "report-state"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def checkupdates(self, cmd, **kwargs):
+        """Like the real one: ignored packages are left out, exit 2 when none remain."""
+        self.assertEqual(cmd, ["checkupdates"])
+        self.refreshes += 1
+        self.database = kwargs["env"]["CHECKUPDATES_DB"]
+        shown = [f"{n} {self.host.installed[n]['version']} -> {self.host.repos[n]['version']}\n"
+                 for n in self.host.pending() if n not in self.host.ignored]
+        return subprocess.CompletedProcess(cmd, 0 if shown else 2, "".join(shown), "")
+
+    def updates(self):
+        self.scan = scanner.full_scan()
+        self.assertEqual(self.scan.errors, [])
+        self.assertEqual(self.scan.native_inventory, "complete")
+        return reporter._build_report(self.config, self.scan)["updates"]
+
+    def test_held_names_reported(self):
+        self.host.add("desk-tool", "1.0-1", "2.0-1", groups=["desk"])
+        self.host.add("held-by-config-x", "1.0-1", "2.0-1")  # Beorn's own hold, reported under policy
+        self.host.ignored = {"lone", "desk-tool"}
+        self.host.options = {"IgnorePkg": "lon[[:alpha:]]\nbase-lib", "IgnoreGroup": "desk"}
+        updates = self.updates()
+        self.assertEqual(updates["heldPackages"], ["desk-tool", "lone"])  # base-lib is not pending
+        self.assertEqual(updates["heldPackagesStatus"], "complete")
+        self.assertNotIn("lone", [p["name"] for p in updates["packages"]])
+
+    def test_everything_held_is_still_reported(self):
+        self.host.ignored = set(self.host.pending())
+        updates = self.updates()
+        self.assertEqual((updates["packages"], updates["heldPackages"]), ([], ["foo-app", "libfoo", "lone"]))
+
+    def test_none_held_is_an_empty_list(self):
+        updates = self.updates()
+        self.assertEqual((updates["heldPackages"], updates["heldPackagesStatus"]), ([], "complete"))
+
+    def test_failed_check_sends_no_list_and_keeps_the_scan(self):
+        for fail in ({"qu": ("garbage\n", "", 0)}, {"pacman_conf": ("", "error", 1)}):
+            self.host.fail = fail
+            with self.subTest(fail=fail):
+                updates = self.updates()
+                self.assertEqual(updates["heldPackagesStatus"], "failed")
+                self.assertNotIn("heldPackages", updates)
+                self.assertEqual(len(updates["packages"]), 3)
+        with mock.patch.object(pacman, "held_pending", side_effect=KeyError("unexpected")):
+            self.assertEqual(self.updates()["heldPackagesStatus"], "failed")
+
+    def test_failed_scan_reports_unknown_holds(self):
+        with mock.patch.object(scanner.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "no")):
+            updates = reporter._build_report(self.config, scanner.full_scan())["updates"]
+        self.assertEqual((updates["nativeInventory"], updates["heldPackagesStatus"]), ("failed", "failed"))
+        self.assertNotIn("heldPackages", updates)
+
+    def test_scan_database_reused_without_sudo(self):
+        self.updates()
+        self.assertEqual((self.refreshes, self.host.ran("refresh")), (1, []))
+        self.assertEqual([c for c in self.host.calls if "sudo" in c], [])
+        used = {c[c.index("--dbpath") + 1] for c in self.host.calls if "--dbpath" in c}
+        self.assertEqual(used, {self.database})
+
+    def test_apt_report_is_unchanged(self):
+        apt = ([PendingUpdate("alloy", "1.0", "1.1", "apt")], [])
+        with mock.patch("beorn.scanner.native_manager", return_value="apt"), \
+                mock.patch.object(scanner, "scan_apt", return_value=apt):
+            updates = self.updates()
+        self.assertEqual(list(updates.items()), [
+            ("scannedAt", self.scan.scanned_at), ("nativeManager", "apt"), ("nativeInventory", "complete"),
+            ("securityClassification", "repository-labels"), ("total", 1), ("security", 0),
+            ("reboot_required", False), ("restart_services", []),
+            ("packages", [{"name": "alloy", "current": "1.0", "new": "1.1", "source": "apt", "type": "unknown"}]),
+            ("errors", []),
+        ])
         self.assertEqual(self.host.calls, [])
 
 

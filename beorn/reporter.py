@@ -62,6 +62,11 @@ def _build_report(
             ],
             "errors": scan.errors,
         }
+        if getattr(scan, "native_manager", "unknown") == "pacman":
+            held = getattr(scan, "held_packages", None)
+            report["updates"]["heldPackagesStatus"] = "failed" if held is None else "complete"
+            if held is not None:  # an empty list means checked, none held
+                report["updates"]["heldPackages"] = held
 
     if security:
         report["security"] = {
