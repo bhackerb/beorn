@@ -41,6 +41,8 @@ class ScanResult:
     native_manager: str = "unsupported"
     native_inventory: str = "unsupported"
     security_classification: str = "unknown"
+    # Pending packages pacman holds; None = not determined. Unused on other hosts.
+    held_packages: Optional[list[str]] = None
 
     @property
     def security_count(self) -> int:
@@ -148,25 +150,41 @@ def scan_apt() -> tuple[list[PendingUpdate], list[str]]:
     return updates, errors
 
 
-def scan_arch() -> tuple[list[PendingUpdate], list[str]]:
+def _pacman_holds(database: str) -> Optional[list[str]]:
+    """Pending packages pacman holds, or None. Never raises: it must not stop the scan."""
+    try:
+        from beorn.pacman import held_pending
+
+        return held_pending(database)
+    except Exception as error:
+        print(f"Could not determine pacman holds: {str(error)[:200]}")
+        return None
+
+
+def scan_arch() -> tuple[list[PendingUpdate], list[str], Optional[list[str]]]:
     """Native repository inventory only, using an isolated checkupdates database.
+
+    Returns (updates, errors, held packages). checkupdates leaves held packages
+    out of its list, so they are read from its database before that is deleted.
 
     checkupdates is intentionally not pacman -Sy: it must never modify the real
     system sync database. AUR/custom package advisory coverage remains separate.
     No update here is classified SECURITY without advisory matching evidence.
     """
     if not shutil.which("checkupdates"):
-        return [], ["Arch native inventory unavailable: install pacman-contrib/checkupdates"]
+        return [], ["Arch native inventory unavailable: install pacman-contrib/checkupdates"], None
     with tempfile.TemporaryDirectory(prefix="beorn-checkupdates-") as database:
         env = {**os.environ, "CHECKUPDATES_DB": database, "LC_ALL": "C"}
         try:
             result = subprocess.run(["checkupdates"], capture_output=True, text=True, timeout=120, env=env)
         except (OSError, subprocess.TimeoutExpired) as error:
-            return [], [f"checkupdates unavailable: {type(error).__name__}"]
-    if result.returncode == 2 and not result.stdout.strip():
-        return [], []
-    if result.returncode != 0:
-        return [], [f"checkupdates failed ({result.returncode}): {result.stderr.strip()[:250]}"]
+            return [], [f"checkupdates unavailable: {type(error).__name__}"], None
+        none_pending = result.returncode == 2 and not result.stdout.strip()
+        if result.returncode != 0 and not none_pending:
+            return [], [f"checkupdates failed ({result.returncode}): {result.stderr.strip()[:250]}"], None
+        held = _pacman_holds(database)
+    if none_pending:
+        return [], [], held
     updates = []
     errors = []
     for line in result.stdout.splitlines():
@@ -178,7 +196,7 @@ def scan_arch() -> tuple[list[PendingUpdate], list[str]]:
         package, current, candidate = match.groups()
         updates.append(PendingUpdate(package=package, current_version=current, new_version=candidate,
                                      source="pacman", update_type=UpdateType.UNKNOWN))
-    return updates, errors
+    return updates, errors, held
 
 
 def scan_snap() -> tuple[list[PendingUpdate], list[str]]:
@@ -263,24 +281,28 @@ def check_restart_services() -> list[str]:
     return services
 
 
+def native_manager() -> str:
+    """The host's own package manager: pacman, apt or unsupported."""
+    if Path("/etc/arch-release").exists():
+        return "pacman"
+    return "apt" if shutil.which("apt") else "unsupported"
+
+
 def full_scan() -> ScanResult:
     """Run a complete update scan across all package managers."""
     result = ScanResult()
 
-    if Path("/etc/arch-release").exists():
-        result.native_manager = "pacman"
-        native = scan_arch
+    result.native_manager = native_manager()
+    if result.native_manager == "pacman":
+        updates, errors, result.held_packages = scan_arch()
         # Available versions are known; security/advisory coverage is still partial.
         result.security_classification = "partial"
-    elif shutil.which("apt"):
-        result.native_manager = "apt"
-        native = scan_apt
+    elif result.native_manager == "apt":
+        updates, errors = scan_apt()
         result.security_classification = "repository-labels"
     else:
-        native = None
         result.errors.append("Native package inventory unsupported on this OS")
-    if native:
-        updates, errors = native()
+    if result.native_manager != "unsupported":
         result.updates.extend(updates)
         result.errors.extend(errors)
         result.native_inventory = "failed" if errors else "complete"

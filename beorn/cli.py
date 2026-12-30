@@ -411,13 +411,15 @@ def _run_install_packages(cmd: dict, config: BeornConfig, clock=datetime.now) ->
 
     Host-side defense in depth: strict payload and tier validation, the
     host-local window for windowOnly batches (checked at start and again
-    just before the real install), a fresh apt scan, fresh fail-closed
-    holds, and unsafe-transaction refusal before anything is installed.
+    just before the real install), a fresh scan, fresh fail-closed holds,
+    and unsafe-transaction refusal before anything is installed. On a pacman
+    host the names are requests: beorn.pacman installs whole dependency groups.
     """
     from types import SimpleNamespace
     from beorn.policy import fresh_system_holds, in_patch_window, is_held_name, patch_window, validate_install_payload
     from beorn.scanner import full_scan
     from beorn.updater import apply_routine_apt_packages
+    from beorn.pacman import apply_routine_pacman_packages
 
     requested, window_only = validate_install_payload(cmd)
     if window_only and not in_patch_window(config, clock()):
@@ -429,12 +431,15 @@ def _run_install_packages(cmd: dict, config: BeornConfig, clock=datetime.now) ->
         _report_best_effort(config, scan_result)
         raise RuntimeError("install-packages refused: scan incomplete: " + "; ".join(scan_result.errors)[:200])
     manager = getattr(scan_result, "native_manager", "apt")
-    if manager != "apt":
+    # A pacman host whose scan lists apt candidates is not a host we understand.
+    consistent = manager == "pacman" and not any(u.source == "apt" for u in scan_result.updates)
+    if manager != "apt" and not consistent:
         _report_best_effort(config, scan_result)
         raise RuntimeError(f"install-packages refused: native package manager {manager} is not apt")
 
-    system_holds = fresh_system_holds()
-    pending = {u.package: u for u in scan_result.updates if u.source == "apt"}
+    # pacman's own holds (IgnorePkg, IgnoreGroup) cover whole groups, so beorn.pacman reads them.
+    system_holds = fresh_system_holds() if manager == "apt" else set()
+    pending = {u.package: u for u in scan_result.updates if u.source == manager}
     applicable, held, not_pending = [], [], []
     for name in requested:
         update = pending.get(name)
@@ -461,9 +466,12 @@ def _run_install_packages(cmd: dict, config: BeornConfig, clock=datetime.now) ->
         _report_best_effort(config)
         return summary[:300]
 
-    print(f"[{_ts()}] install-packages: {len(applicable)} routine apt package(s): {', '.join(u.package for u in applicable)}")
+    print(f"[{_ts()}] install-packages: {len(applicable)} routine {manager} package(s): {', '.join(u.package for u in applicable)}")
     window_check = (lambda: in_patch_window(config, clock())) if window_only else None
-    result = apply_routine_apt_packages(applicable, config, system_holds=system_holds, window_check=window_check)
+    if manager == "pacman":
+        result = apply_routine_pacman_packages(applicable, config, window_check=window_check)
+    else:
+        result = apply_routine_apt_packages(applicable, config, system_holds=system_holds, window_check=window_check)
     result.skipped.extend(held + not_pending)
     result.log.extend(notes)
     for line in result.log:
@@ -482,10 +490,13 @@ def _run_install_packages(cmd: dict, config: BeornConfig, clock=datetime.now) ->
 def _run_remediation(cmd: dict, config: BeornConfig) -> str:
     """One typed remediation (protocol 2). No args, no packages, no free text."""
     from beorn.policy import validate_remediation_payload
-    from beorn.scanner import full_scan
-    from beorn import updater
+    from beorn.scanner import full_scan, native_manager
+    from beorn import pacman, updater
 
     command = validate_remediation_payload(cmd)
+    on_pacman = native_manager() == "pacman"
+    if on_pacman and command in ("dpkg-configure", "apt-fix-broken"):
+        raise RuntimeError(f"{command} refused: this host uses pacman, not apt")
     if command == "dpkg-configure":
         try:
             return updater.remediate_dpkg_configure()
@@ -497,11 +508,12 @@ def _run_remediation(cmd: dict, config: BeornConfig) -> str:
         finally:
             _report_best_effort(config)
     if command == "wait-for-lock":
-        return updater.wait_for_package_locks()
+        return pacman.wait_for_lock() if on_pacman else updater.wait_for_package_locks()
     if command == "clean-package-cache":
-        return updater.clean_package_cache()
-    # refresh-package-lists
-    outcome = updater.refresh_package_lists()
+        return pacman.clean_package_cache() if on_pacman else updater.clean_package_cache()
+    # refresh-package-lists. On pacman the scan itself refreshes a private
+    # database; the system one must not get ahead of what is installed.
+    outcome = "private package database refreshed" if on_pacman else updater.refresh_package_lists()
     scan_result = full_scan()
     _report_best_effort(config, scan_result)
     if scan_result.errors:
