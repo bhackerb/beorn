@@ -156,7 +156,10 @@ requested names are requests, and whole groups are what gets installed
   group, so `applied` can list more than was asked for.
 - **Skipped groups.** One member that is held (`hold_packages`, `IgnorePkg`,
   `IgnoreGroup`) or not routine skips the whole group, and the log names it.
-  `systemd-libs`, for example, is blocked through `systemd`. A dependency that
+  `systemd-libs`, for example, is blocked through `systemd`. Pacman decides what
+  `IgnorePkg` and `IgnoreGroup` cover: its `[ignored]` marker is a hold, and
+  Beorn matches the patterns with the same C library call. A pattern that cannot
+  be evaluated refuses the batch. A dependency that
   has to be newly installed joins the graph and follows the same rules. A group
   is also skipped when a package from outside the repositories (AUR, manual)
   depends on a member whose provided shared-library version changes. A library
@@ -177,17 +180,20 @@ requested names are requests, and whole groups are what gets installed
   an unsigned, untrusted or altered file is refused, and pacman cannot add a
   package. The files are loaded once with `--print` to check this before
   anything changes.
-- **Rollback point.** Either the snap-pac pre hook is active for snapper's
-  `root` config, or Beorn takes a snapper pre snapshot and checks that it is
-  listed. Otherwise the install is refused. Beorn never rolls back by itself; the
-  result names the snapshot number. If snap-pac turns out to have recorded no
-  snapshot, the result fails.
+- **Rollback point.** Beorn takes its own snapper pre snapshot of `/` and checks
+  that it is listed before it runs the install; otherwise the install is refused.
+  snap-pac's hook does not count, because it exits 0 even when snapper fails. On
+  a host with snap-pac its own pair is taken as well, and both follow snapper's
+  `number` cleanup. Beorn never rolls back by itself; the result names its
+  snapshot number.
 - **Guards.** `/var/lib/pacman/db.lck` must be absent at the start and just before
   the install, and is never deleted. Free space must cover the download, the
   installed size and 1 GiB. The install is refused if the installed packages
   changed while it was being prepared.
-- **Health.** `pacman -Dk` problems and failed system units are compared with
-  before, and core units are checked as on apt. The installed versions must match
+- **Health.** Missing dependencies from `pacman -Dk` and failed system units are
+  compared with before, and core units are checked as on apt. Any other line from
+  `pacman -Dk`, such as a missing file list, means the check did not finish: it
+  refuses the install before, and fails the result after. The installed versions must match
   the plan, and an `error:` line from pacman fails the result.
 
 ### Remediations

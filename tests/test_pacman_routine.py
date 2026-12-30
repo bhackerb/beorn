@@ -69,7 +69,6 @@ class FakeHost:
         self.dk = [""]                          # -Dk error text, before then after
         self.failed_units = [""]
         self.snapshots = {0: "single", 7: "pre", 8: "post"}
-        self.snap_pac_works = True
         self.create_registers = True
         self.changed = False
 
@@ -191,8 +190,6 @@ class FakeHost:
         names = self.names_of(cmd)
         for name in names if self.install_only is None else self.install_only:
             self.installed[name] = dict(self.repos[name])
-        if self.snap_pac_works and (self.root / "system-hooks" / pacman.SNAP_PAC_HOOK).exists():
-            self.snapshots[max(self.snapshots) + 1] = "pre"
         self.changed = True
         return self.install_result
 
@@ -234,23 +231,17 @@ class PacmanCase(HermeticCase):
     def setUp(self):
         super().setUp()
         root = Path(self.tmp.name) / "host"
-        for name in ("cache", "hooks", "system-hooks", "db/local", "db/sync"):
+        for name in ("cache", "db/local", "db/sync"):
             (root / name).mkdir(parents=True)
-        (root / "system-hooks" / pacman.SNAP_PAC_HOOK).write_text(
-            "[Action]\nWhen = PreTransaction\nExec = /usr/share/libalpm/scripts/snap-pac pre\nAbortOnFail\n")
         self.root = root
         self.free = 100 * GIB
         for p in (
             mock.patch.object(pacman, "PACMAN_DBPATH", str(root / "db")),
-            mock.patch.object(pacman, "SYSTEM_HOOK_DIR", str(root / "system-hooks")),
-            mock.patch.object(pacman, "SNAP_PAC_INI", str(root / "snap-pac.ini")),
             mock.patch.object(pacman.shutil, "disk_usage", side_effect=lambda path: Usage(0, 0, self.free)),
             mock.patch("beorn.scanner.native_manager", return_value="pacman"),
-            mock.patch.dict(os.environ),
         ):
             p.start()
             self.addCleanup(p.stop)
-        os.environ.pop("SNAP_PAC_SKIP", None)
         self.host = FakeHost(root)
         p = mock.patch.object(updater, "_run", self.host)
         p.start()
@@ -347,6 +338,36 @@ class GroupTests(PacmanCase):
         self.host.options["IgnorePkg"] = "pin*"
         self.assertRefused(self.apply("foo-app"), r"pinned \(held by IgnorePkg\)")
 
+    def test_pacman_marker_alone_blocks_the_group(self):
+        self.host.add("pinned", "1.0-1", "2.0-1", depends=["libfoo"])
+        self.host.ignored = {"pinned"}
+        self.assertRefused(self.apply("foo-app"), r"pinned \(ignored by pacman\)")
+
+    def test_ignore_patterns_match_as_in_pacman(self):
+        # Checked against pacman -Qu on a real host; Python's fnmatch gets the first three wrong.
+        for pattern, name, expected in (("lone[[:alpha:]]*", "lonely", True), ("[^a]one", "lone", True),
+                                        ("lo\\ne", "lone", True), ("lon?", "lone", True), ("lone[", "lone", False),
+                                        ("LONE", "lone", False)):
+            with self.subTest(pattern=pattern):
+                self.assertIs(pacman.pacman_match(pattern, name), expected)
+
+    def test_ignoregroup_uses_pacman_matching(self):
+        self.host.add("desk-tool", "1.0-1", "2.0-1", depends=["libfoo"], groups=["desk"])
+        self.host.options["IgnoreGroup"] = "des[[:alpha:]]"
+        self.assertRefused(self.apply("foo-app"), r"desk-tool \(held by IgnoreGroup\)")
+
+    def test_pattern_that_cannot_be_evaluated_refuses(self):
+        for option in ("IgnorePkg", "IgnoreGroup"):
+            self.host.options = {"IgnorePkg": "", "IgnoreGroup": "", option: "caf\u00e9*"}
+            with self.subTest(option=option):
+                self.assertRefused(self.apply("lone"), f"cannot evaluate {option} pattern")
+        self.host.options = {"IgnorePkg": "other", "IgnoreGroup": ""}
+        library = mock.Mock()
+        library.fnmatch.return_value = 2
+        for loader in ({"return_value": library}, {"side_effect": OSError("no libc")}):
+            with self.subTest(loader=loader), mock.patch.object(pacman.ctypes, "CDLL", **loader):
+                self.assertRefused(self.apply("lone"), "cannot evaluate pattern 'other'")
+
     def test_ignoregroup_member_blocks_the_group(self):
         self.host.add("desk-tool", "1.0-1", "2.0-1", depends=["libfoo"], groups=["desk"])
         self.host.options["IgnoreGroup"] = "desk"
@@ -405,6 +426,16 @@ class NewDependencyTests(PacmanCase):
     def test_ignored_new_dependency_blocks(self):
         self.host.options["IgnorePkg"] = "new-dep"
         self.assertRefused(self.apply("lone"), r"new-dep \(held by IgnorePkg\)")
+
+    def test_new_dependency_ignored_by_a_posix_class(self):
+        self.host.options["IgnorePkg"] = "new-[[:alpha:]]*"
+        self.assertRefused(self.apply("lone"), r"new-dep \(held by IgnorePkg\)")
+
+    def test_failed_dependency_mark_is_in_the_receipt_text(self):
+        self.host.fail = {"asdeps": ("", "error: could not lock database", 1)}
+        result = self.apply("lone")
+        self.assertInstalled(result, ["lone", "new-dep"])
+        self.assertIn("1 new package(s) left marked as explicitly installed: new-dep", result.health)
 
     def test_new_dependency_conflicting_with_installed_package(self):
         self.host.repos["new-dep"]["conflicts"] = ["base-lib"]
@@ -561,53 +592,31 @@ class GuardTests(PacmanCase):
 
 
 class SnapshotTests(PacmanCase):
-    def drop_hook(self):
-        (self.root / "system-hooks" / pacman.SNAP_PAC_HOOK).unlink()
-
-    def test_snap_pac_snapshot_reported(self):
+    def test_own_snapshot_is_listed_before_the_install(self):
+        self.host.on_install = lambda: self.assertEqual(self.host.snapshots.get(9), "pre")
         result = self.apply("lone")
         self.assertInstalled(result, ["lone"])
-        self.assertEqual(self.host.ran("create"), [])
+        self.assertEqual(len(self.host.ran("create")), 1)
         self.assertIn("rollback snapshot 9 (root)", result.health)
+        self.assertIn("Took rollback snapshot 9 (root)", result.log)
 
-    def test_own_snapshot_without_snap_pac(self):
-        def masked():
-            (self.root / "hooks" / pacman.SNAP_PAC_HOOK).symlink_to("/dev/null")
-
-        def disabled():
-            (self.root / "hooks" / pacman.SNAP_PAC_HOOK).unlink()
-            (self.root / "snap-pac.ini").write_text("[root]\nsnapshot = False\n")
-
-        for case in (masked, disabled, self.drop_hook):
-            case()
-            self.host.calls.clear()
-            self.host.installed["lone"]["version"] = "3.0-1"
-            self.host.on_install = lambda: self.assertEqual(len(self.host.ran("create")), 1)
-            with self.subTest(case=case.__name__):
-                result = self.apply("lone")
-                self.assertInstalled(result, ["lone"])
-                self.assertRegex(result.health, r"rollback snapshot \d+ \(root\)")
-
-    def test_no_snapshot_means_refusal(self):
-        self.host.fail = {"configs": ("home,/home\n", "", 0)}
-        self.assertRefused(self.apply("lone"), "no rollback point: snapper has no config for /")
-        self.host.fail = {"configs": ("", "snapper: not found", 127)}
-        self.assertRefused(self.apply("lone"), "snapper list-configs failed")
-        self.host.fail = {"snapshots": ("", "No permissions.", 1)}
-        self.assertRefused(self.apply("lone"), "snapper list failed")
-        self.drop_hook()
-        self.host.fail = {"create": ("", "failed", 1)}
-        self.assertRefused(self.apply("lone"), "snapper create failed")
-        self.host.fail = {}
-        self.host.create_registers = False
+    def test_missing_snapshot_refuses_the_install(self):
+        self.host.create_registers = False  # snapper answers, but nothing was recorded
         self.assertRefused(self.apply("lone"), "no rollback point: snapshot 9 is not listed")
 
-    def test_snap_pac_recording_nothing_fails_the_result(self):
-        self.host.snap_pac_works = False
-        result = self.apply("lone")
-        self.assertEqual(result.applied, ["lone"])
-        self.assertFalse(result.success)
-        self.assertIn("rollback snapshot missing", result.health)
+    def test_no_snapshot_means_refusal(self):
+        for fail, message in (
+            ({"configs": ("home,/home\n", "", 0)}, "no rollback point: snapper has no config for /"),
+            ({"configs": ("", "snapper: not found", 127)}, "snapper list-configs failed"),
+            ({"snapshots": ("", "No permissions.", 1)}, "snapper list failed"),
+            ({"snapshots": ("garbage\n", "", 0)}, "unrecognized snapper line"),
+            ({"create": ("", "failed", 1)}, "snapper create failed"),
+            ({"create": ("\n", "", 0)}, "snapper printed no snapshot number"),
+            ({"create": ("7\n", "", 0)}, "snapshot 7 is not listed"),  # an old one is not ours
+        ):
+            self.host.fail = fail
+            with self.subTest(message=message):
+                self.assertRefused(self.apply("lone"), message)
 
 
 class HealthTests(PacmanCase):
@@ -628,6 +637,34 @@ class HealthTests(PacmanCase):
         self.host.dk = ["", "error: missing 'gone' dependency for 'lone'\n"]
         self.degraded("1 new dependency problem")
 
+    INCOMPLETE = ("error: 'jq-1.0-1': file list is missing\n", "error: 'jq-1.0-1': description file is missing\n",
+                  "error: something new\n", "warning: something new\n")
+
+    def test_incomplete_dependency_check_before_refuses(self):
+        finding = "error: missing 'gone' dependency for 'lone'\n"
+        for text in (*self.INCOMPLETE, *(finding + line for line in self.INCOMPLETE)):
+            self.host.dk = [text]
+            with self.subTest(text=text):
+                self.assertRefused(self.apply("lone"), "REFUSED: pacman -Dk gave no complete answer")
+        for answer in (("", "", 0), ("", "", 1), ("", finding, -9), ("No database errors have been found!\n", finding, 0)):
+            self.host.fail = {"dk": answer}
+            with self.subTest(answer=answer):
+                self.assertRefused(self.apply("lone"), "REFUSED: pacman -Dk gave no complete answer")
+
+    def test_incomplete_dependency_check_after_fails_health(self):
+        for text in self.INCOMPLETE:
+            self.host.changed = False
+            self.host.installed["lone"]["version"] = "3.0-1"
+            self.host.dk = ["", text]
+            with self.subTest(text=text):
+                result = self.apply("lone")
+                self.assertFalse(result.success)
+                self.assertIn("pacman -Dk gave no complete answer", result.health)
+
+    def test_unrecognized_failed_unit_line_refuses(self):
+        self.host.failed_units = ["Failed to list units\n"]
+        self.assertRefused(self.apply("lone"), "failed-unit probe returned an unrecognized line")
+
     def test_newly_failed_unit(self):
         self.host.failed_units = ["", "made-up.service loaded failed failed Made up\n"]
         self.degraded("newly failed units: made-up.service")
@@ -644,8 +681,8 @@ class HealthTests(PacmanCase):
                 self.assertRefused(self.apply("lone"), "REFUSED: (pacman -Dk|systemctl)")
 
     def test_probe_failing_after_fails_health(self):
-        for op, message in (("dk", "pacman -Dk gave no clear answer"), ("failed", "failed-unit probe failed"),
-                            ("unit", "systemctl probe failed"), ("snapshots", "rollback snapshot unknown")):
+        for op, message in (("dk", "pacman -Dk gave no complete answer"), ("failed", "failed-unit probe failed"),
+                            ("unit", "systemctl probe failed")):
             self.host.changed = False
             self.host.installed["lone"]["version"] = "3.0-1"
             self.host.fail = {(op, "after"): ("", "timed out", 124)}

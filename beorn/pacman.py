@@ -16,8 +16,7 @@ add a package that is not on the command line.
 
 from __future__ import annotations
 
-import configparser
-import fnmatch
+import ctypes
 import os
 import re
 import shutil
@@ -25,7 +24,6 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional
 
 from beorn import updater
@@ -34,9 +32,6 @@ from beorn.scanner import PendingUpdate
 from beorn.updater import ProbeError, UpdateResult, check_core_units, core_unit_states
 
 PACMAN_DBPATH = "/var/lib/pacman"
-SYSTEM_HOOK_DIR = "/usr/share/libalpm/hooks"
-SNAP_PAC_HOOK = "05-snap-pac-pre.hook"
-SNAP_PAC_INI = "/etc/snap-pac.ini"
 DISK_MARGIN_MB = 1024
 _MAX_PLAN_PASSES = 8
 _SETTLE_SECONDS = 5.0
@@ -48,6 +43,8 @@ _REPO_LINE = re.compile(rf"(\S+) ({_NAME}) ({_VERSION})(?: \[installed(?:: \S+)?
 _INSTALLED_LINE = re.compile(rf"({_NAME}) ({_VERSION})")
 _SIM_FORMAT = "beorn|%r|%n|%v|%f"
 _SIM_LINE = re.compile(rf"beorn\|([^|\s]+)\|({_NAME})\|({_VERSION})\|([^|\s/]+)")
+_DEPENDENCY_FINDING = re.compile(r"error: missing '[^']+' dependency for '[^']+'")
+_NO_FINDINGS = "No database errors have been found!"
 _FIELD_LINE = re.compile(r"([A-Z][A-Za-z ]*?)\s*: ?(.*)")
 _DEPENDENCY = re.compile(r"([^<>=\s]+)(?:(<=|>=|=|<|>)(\S+))?")
 _SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?) (B|KiB|MiB|GiB)")
@@ -81,6 +78,7 @@ class HostState:
     installed: dict[str, Package]
     pending: dict[str, Package]  # candidates, including ignored ones
     detached: set[str]  # installed packages no repository offers at their version
+    ignored: set[str] = field(default_factory=set)  # pending packages pacman itself marks [ignored]
     ignore_packages: tuple[str, ...] = ()
     ignore_groups: tuple[str, ...] = ()
 
@@ -227,11 +225,14 @@ def read_host_state(database: str) -> HostState:
     if rc not in (0, 1) or (rc == 1 and (stdout.strip() or stderr.strip())):  # 1 with no output = none pending
         raise PacmanError(f"pacman -Qu failed (rc={rc}): {stderr.strip()[:160]}")
     versions: dict[str, str] = {}
+    ignored: set[str] = set()
     for line in stdout.splitlines():
         match = _PENDING_LINE.fullmatch(line.strip())
         if not match:
             raise PacmanError(f"unrecognized pending line: {line[:80]!r}")
         versions[match.group(1)] = match.group(3)
+        if match.group(4):
+            ignored.add(match.group(1))
     pending = candidate_info(versions, database)
     for name, package in pending.items():
         if name not in installed or package.version != versions[name]:
@@ -241,9 +242,35 @@ def read_host_state(database: str) -> HostState:
         installed=installed,
         pending=pending,
         detached={n for n, p in installed.items() if n not in pending and offered.get(n) != p.version},
-        ignore_packages=tuple(_query(["pacman-conf", "IgnorePkg"], "pacman-conf IgnorePkg").split()),
-        ignore_groups=tuple(_query(["pacman-conf", "IgnoreGroup"], "pacman-conf IgnoreGroup").split()),
+        ignored=ignored,
+        ignore_packages=_config_patterns("IgnorePkg"),
+        ignore_groups=_config_patterns("IgnoreGroup"),
     )
+
+
+def _config_patterns(option: str) -> tuple[str, ...]:
+    patterns = tuple(line for line in _query(["pacman-conf", option], f"pacman-conf {option}").splitlines() if line)
+    for pattern in patterns:
+        if not pattern.isascii() or not pattern.isprintable():
+            raise PacmanError(f"cannot evaluate {option} pattern {pattern[:60]!r}")
+    return patterns
+
+
+def pacman_match(pattern: str, name: str) -> bool:
+    """libc fnmatch with no flags, the call libalpm makes for IgnorePkg and IgnoreGroup.
+
+    Python's fnmatch reads patterns such as [[:alpha:]] and [^a] differently.
+    """
+    try:
+        function = ctypes.CDLL(None).fnmatch
+        function.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+        function.restype = ctypes.c_int
+        answer = function(pattern.encode("ascii"), name.encode("ascii"), 0)
+    except (OSError, AttributeError, ValueError) as e:
+        raise PacmanError(f"cannot evaluate pattern {pattern[:60]!r}: {type(e).__name__}") from e
+    if answer not in (0, 1):  # 1 = FNM_NOMATCH, anything else is an error
+        raise PacmanError(f"cannot evaluate pattern {pattern[:60]!r} (fnmatch returned {answer})")
+    return answer == 0
 
 
 def vercmp(a: str, b: str) -> int:
@@ -301,12 +328,14 @@ def block_reason(package: Package, state: HostState, config: BeornConfig) -> Opt
         return tier
     if is_held_name(package.name, config, set()):
         return "held"
-    if any(fnmatch.fnmatchcase(package.name, p) for p in state.ignore_packages):
+    if any(pacman_match(p, package.name) for p in state.ignore_packages):
         return "held by IgnorePkg"
     installed = state.installed.get(package.name)
     groups = set(package.groups) | set(installed.groups if installed else ())
-    if any(fnmatch.fnmatchcase(g, p) for g in groups for p in state.ignore_groups):
+    if any(pacman_match(p, g) for g in groups for p in state.ignore_groups):
         return "held by IgnoreGroup"
+    if package.name in state.ignored:
+        return "ignored by pacman"
     return None
 
 
@@ -566,13 +595,6 @@ def verify_files(config_path: str, files: list[str], plan: Plan) -> None:
 # Snapshot
 # ---------------------------------------------------------------------------
 
-@dataclass
-class RollbackPoint:
-    config: str
-    number: Optional[int]  # known when Beorn took it; None when snap-pac will
-    before: set[int] = field(default_factory=set)
-
-
 def _pre_snapshots(config: str) -> set[int]:
     stdout = _query(["sudo", "snapper", "--csvout", "--no-headers", "-c", config, "list",
                      "--disable-used-space", "--columns", "number,type"], "snapper list")
@@ -586,26 +608,12 @@ def _pre_snapshots(config: str) -> set[int]:
     return numbers
 
 
-def snap_pac_active(hook_dirs: list[str]) -> bool:
-    """Will snap-pac's own pre-transaction hook snapshot the root config?"""
-    if os.environ.get("SNAP_PAC_SKIP"):
-        return False
-    if any(os.path.lexists(os.path.join(d, SNAP_PAC_HOOK)) for d in hook_dirs
-           if os.path.normpath(d) != SYSTEM_HOOK_DIR):
-        return False  # overridden or masked by the operator
-    try:
-        hook = Path(SYSTEM_HOOK_DIR, SNAP_PAC_HOOK).read_text()
-        ini = configparser.ConfigParser()
-        ini["root"] = {"snapshot": "True"}
-        ini.read(SNAP_PAC_INI)  # a missing file means the defaults
-        enabled = ini.getboolean("root", "snapshot")
-    except (OSError, ValueError, configparser.Error):
-        return False
-    return enabled and "PreTransaction" in hook and "snap-pac pre" in hook
+def take_snapshot() -> str:
+    """Take a pre snapshot of / and see it listed, or refuse. Returns how to name it.
 
-
-def ensure_rollback_point(hook_dirs: list[str]) -> RollbackPoint:
-    """snap-pac will take the snapshot, or take one now and see it listed. Else refuse."""
+    snap-pac's own hook cannot stand in for this: it exits 0 even when snapper
+    fails, so pacman would carry on without a snapshot.
+    """
     stdout = _query(["sudo", "snapper", "--csvout", "--no-headers", "list-configs",
                      "--columns", "config,subvolume"], "snapper list-configs")
     configs = [name for name, _, volume in (line.strip().partition(",") for line in stdout.splitlines())
@@ -614,8 +622,6 @@ def ensure_rollback_point(hook_dirs: list[str]) -> RollbackPoint:
         raise PacmanError("no rollback point: snapper has no config for /")
     config = "root" if "root" in configs else configs[0]
     before = _pre_snapshots(config)
-    if config == "root" and snap_pac_active(hook_dirs):
-        return RollbackPoint(config, None, before)
     stdout = _query(["sudo", "snapper", "-c", config, "create", "--type", "pre", "--cleanup-algorithm", "number",
                      "--print-number", "--description", "beorn install-packages"], "snapper create", timeout=300)
     if not re.fullmatch(r"\d+", stdout.strip()):
@@ -623,20 +629,7 @@ def ensure_rollback_point(hook_dirs: list[str]) -> RollbackPoint:
     number = int(stdout.strip())
     if number in before or number not in _pre_snapshots(config):
         raise PacmanError(f"no rollback point: snapshot {number} is not listed")
-    return RollbackPoint(config, number, before)
-
-
-def resolve_snapshot(point: RollbackPoint) -> tuple[bool, str]:
-    """Name the snapshot to go back to. Used after the install, so it never raises."""
-    if point.number is not None:
-        return True, f"rollback snapshot {point.number} ({point.config})"
-    try:
-        taken = _pre_snapshots(point.config) - point.before
-    except PacmanError as e:
-        return False, f"rollback snapshot unknown: {str(e)[:120]}"
-    if not taken:
-        return False, "rollback snapshot missing: snap-pac recorded none"
-    return True, f"rollback snapshot {min(taken)} ({point.config})"
+    return f"rollback snapshot {number} ({config})"
 
 
 # ---------------------------------------------------------------------------
@@ -651,12 +644,19 @@ class HealthBaseline:
 
 
 def dependency_errors() -> set[str]:
-    """Problems `pacman -Dk` reports about installed packages. Raises ProbeError."""
+    """Missing dependencies `pacman -Dk` reports. Raises ProbeError.
+
+    pacman stops early when its database is incomplete and still exits 1, so
+    any line that is not a dependency finding means the check did not finish.
+    """
     stdout, stderr, rc = updater._run(["pacman", "-Dk", "--color", "never"], timeout=120)
-    errors = {line.strip() for line in (stdout + "\n" + stderr).splitlines() if line.startswith("error:")}
-    if rc not in (0, 1) or bool(rc) != bool(errors):
-        raise ProbeError(f"pacman -Dk gave no clear answer (rc={rc}): {stderr.strip()[:80]}")
-    return errors
+    lines = [line.strip() for line in (stdout + "\n" + stderr).splitlines() if line.strip()]
+    if rc == 0 and lines == [_NO_FINDINGS]:
+        return set()
+    unknown = [line for line in lines if not _DEPENDENCY_FINDING.fullmatch(line)]
+    if rc != 1 or not lines or unknown:
+        raise ProbeError(f"pacman -Dk gave no complete answer (rc={rc}): {(unknown or ['no findings'])[0][:100]}")
+    return set(lines)
 
 
 def failed_units() -> set[str]:
@@ -664,7 +664,13 @@ def failed_units() -> set[str]:
         ["systemctl", "list-units", "--state=failed", "--plain", "--no-legend", "--no-pager"], timeout=30)
     if rc != 0:
         raise ProbeError(f"systemctl failed-unit probe failed (rc={rc}): {stderr.strip()[:80]}")
-    return {line.split()[0] for line in stdout.splitlines() if line.strip()}
+    units = set()
+    for line in filter(str.strip, stdout.splitlines()):
+        fields = line.split()  # UNIT LOAD ACTIVE SUB DESCRIPTION
+        if len(fields) < 4 or "." not in fields[0] or fields[2] != "failed":
+            raise ProbeError(f"systemctl failed-unit probe returned an unrecognized line: {line.strip()[:80]}")
+        units.add(fields[0])
+    return units
 
 
 def health_baseline() -> HealthBaseline:
@@ -766,7 +772,8 @@ def _install(names, database, config, result, sleep, window_check) -> None:
     verify_files(install_config, files, plan)
 
     before = health_baseline()
-    rollback = ensure_rollback_point(options.get("HookDir", []))
+    snapshot = take_snapshot()
+    result.log.append(f"Took {snapshot}")
     if installed_versions() != {n: p.version for n, p in state.installed.items()}:
         raise PacmanError("installed packages changed while the install was being prepared")
     _refuse_if_locked()
@@ -802,14 +809,13 @@ def _install(names, database, config, result, sleep, window_check) -> None:
         # -U marks what it adds as explicitly installed; -S would not.
         _, _, mark_rc = updater._run(["sudo", "pacman", "-D", "--asdeps", "--", *new], timeout=60)
         if mark_rc != 0:
-            result.log.append(f"Could not mark as dependencies: {', '.join(new)}")
+            snapshot += f"; {len(new)} new package(s) left marked as explicitly installed: {', '.join(new)[:80]}"
 
     healthy, health = health_after(before, sleep)
     complaints = [line.strip() for line in (stdout + "\n" + stderr).splitlines() if line.startswith("error:")]
     if rc == 0 and complaints:
         healthy, health = False, f"pacman reported {complaints[0][:100]}; {health}"
-    snapshot_ok, snapshot = resolve_snapshot(rollback)
-    result.healthy = healthy and snapshot_ok
+    result.healthy = healthy
     result.health = f"{snapshot}; {health}"
     result.log.append(f"Post-install health: {result.health}")
     if not result.healthy:
